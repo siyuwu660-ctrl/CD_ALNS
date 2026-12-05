@@ -9,6 +9,9 @@ switch (args)
     case ["alns", var small, var snapshot, var output]:
         AlnsGate.Run(small, snapshot, output);
         break;
+    case ["repair-mode"]:
+        RepairModeGate.Run();
+        break;
     case ["sequential", var small, var output]:
         SequentialGate.Run(small, output);
         break;
@@ -31,7 +34,7 @@ switch (args)
         }
         break;
     default:
-        throw new ArgumentException("Expected endpoint, alns, sequential, provenance or pdb followed by its inputs.");
+        throw new ArgumentException("Expected endpoint, alns, repair-mode, sequential, provenance or pdb followed by its inputs.");
 }
 
 namespace C5

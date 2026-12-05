@@ -19,16 +19,19 @@ internal static class FullMacroCandidateVerifier
     /// <param name="solveSeconds">Maximum native solve time in seconds.</param>
     /// <param name="logPath">Path for the native log.</param>
     /// <param name="onVerified">Optional callback reading the solved model and its canonical snapshot.</param>
+    /// <param name="threads">Maximum native solver threads from one through 64.</param>
     /// <returns>Candidate proof status, validator report and canonical snapshot when verified.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The thread count is outside the supported range.</exception>
     internal static FullMacroCandidateVerification Verify(TimetablingInstance instance,MasterSolutionSnapshot candidate,
         ServiceWindowPolicy policy,Func<double> remainingSeconds,double solveSeconds,string logPath,
-        Action<BasicMilpModel,MasterSolutionSnapshot>? onVerified=null)
+        Action<BasicMilpModel,MasterSolutionSnapshot>? onVerified=null,int threads=SolverThreadOptions.Default)
     {
+        SolverThreadOptions.Validate(threads);
         Stopwatch clock=Stopwatch.StartNew();
         string sourceFingerprint=SnapshotFingerprint.Calculate(candidate);
         if(remainingSeconds()<=0) return new("UnknownBudgetBeforeCompleteCarrier",clock.Elapsed.TotalSeconds,0,0,0,sourceFingerprint,null,null,null);
         using BasicMilpModel complete=BuildCarrier(instance,candidate,policy);
-        return VerifyCandidate(complete,candidate,policy,remainingSeconds,solveSeconds,logPath,onVerified,clock,sourceFingerprint);
+        return VerifyCandidate(complete,candidate,policy,remainingSeconds,solveSeconds,logPath,onVerified,clock,sourceFingerprint,threads);
     }
 
     /// <summary>Builds the full macro model with temporal screening and the candidate's saved station-event set.</summary>
@@ -52,13 +55,14 @@ internal static class FullMacroCandidateVerifier
     /// <param name="onVerified">Optional callback invoked with the solved carrier and the validated snapshot.</param>
     /// <param name="clock">Running verification stopwatch, including construction time if applicable.</param>
     /// <param name="sourceFingerprint">Fingerprint of the input candidate.</param>
+    /// <param name="threads">Validated native solver thread limit.</param>
     /// <param name="temporaryRows">Receives handles to candidate equality rows when the caller reuses the carrier.</param>
     /// <returns>Candidate proof status, validator report and canonical snapshot when verified.</returns>
     /// <exception cref="InvalidDataException">The candidate is incomplete or violates the physical readback contract.</exception>
     internal static FullMacroCandidateVerification VerifyCandidate(BasicMilpModel complete, MasterSolutionSnapshot candidate,
         ServiceWindowPolicy policy, Func<double> remainingSeconds, double solveSeconds, string logPath,
         Action<BasicMilpModel, MasterSolutionSnapshot>? onVerified, Stopwatch clock, string sourceFingerprint,
-        List<GRBConstr>? temporaryRows = null)
+        int threads, List<GRBConstr>? temporaryRows = null)
     {
         complete.Model.Set(GRB.IntParam.OutputFlag,0);
         // Preserve every original bound. Only this candidate's physical decisions and existing order witnesses are fixed.
@@ -76,7 +80,7 @@ internal static class FullMacroCandidateVerifier
         int? nativeStatus = null;
         if(remainingSeconds()<=0) return Result("UnknownBudgetDuringCompleteCarrierBuild");
         complete.Model.Set(GRB.DoubleParam.TimeLimit,Math.Min(solveSeconds,Math.Max(0.001,remainingSeconds())));
-        complete.Model.Set(GRB.IntParam.Threads,4);
+        complete.Model.Set(GRB.IntParam.Threads,threads);
         complete.Model.Set(GRB.IntParam.Seed,0);
         complete.Model.Set(GRB.IntParam.MIPFocus,1);
         complete.Model.Set(GRB.IntParam.SolutionLimit,1);

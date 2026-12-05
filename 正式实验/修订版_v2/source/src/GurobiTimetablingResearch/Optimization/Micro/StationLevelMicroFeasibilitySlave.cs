@@ -1,5 +1,6 @@
 // 车站级微观从问题按站提取到发事件、径路股道备选和占用间隔，通过组合搜索检验主问题解能否落实为站内分配。
 // 每个车站子问题返回可行赋值或带最小性状态的冲突核；全局结果聚合站级状态，为 Benders 风格反馈和热点修复提供证据。
+using System.Collections.ObjectModel;
 using System.Globalization;
 using Gurobi;
 using GurobiTimetablingResearch.Domain;
@@ -42,9 +43,15 @@ internal sealed class StationLevelMicroFeasibilitySlave
             .ToList();
     }
 
+    /// <summary>Extracts incumbent values on the calling thread and checks the resulting fixed-clock station problems.</summary>
+    /// <param name="model">Incumbent carrier whose Gurobi handles are used only on the calling thread.</param>
+    /// <param name="request">Optional station subset, fixed resource evidence and overall deadline.</param>
+    /// <param name="stationWorkers">Maximum simultaneous single-threaded station searches.</param>
+    /// <returns>Station results, conflicts and diagnostics in ordinal station order.</returns>
     internal StationLevelMicroFeasibilitySlaveResult Solve(
         BasicMilpModel model,
-        MicroFeasibilitySlaveRequest? request = null)
+        MicroFeasibilitySlaveRequest? request = null,
+        int stationWorkers = 1)
     {
         if (!model.HasIncumbentSolution)
         {
@@ -68,45 +75,41 @@ internal sealed class StationLevelMicroFeasibilitySlave
                 Array.Empty<MicroConflictExplanation>());
         }
 
-        Dictionary<int, TrainRecord> trainByIndex = model.Instance.Trains.ToDictionary(train => train.TrainIndex);
+        TimetablingInstance instance = model.Instance;
+        Func<double> remaining = StationEvaluation.CaptureDeadline(request?.RemainingSeconds);
+        Dictionary<int, TrainRecord> trainByIndex = instance.Trains.ToDictionary(train => train.TrainIndex);
         List<StationMicroRequirement> allRequirements = BuildRequirements(model, trainByIndex);
         IReadOnlySet<string>? targetStations = request?.StationNames;
+        var fixedByStation = request?.FixedAssignments?.ToLookup(
+            witness => witness.StationName, StringComparer.OrdinalIgnoreCase);
+        var stations = allRequirements.GroupBy(requirement => requirement.StationName, StringComparer.OrdinalIgnoreCase)
+            .Where(group => targetStations is null || targetStations.Count == 0 || targetStations.Contains(group.Key))
+            .OrderBy(group => group.Key, StringComparer.Ordinal)
+            .Select(group => new
+            {
+                StationName = group.Key,
+                Requirements = Array.AsReadOnly(group.ToArray()),
+                FixedAssignments = fixedByStation is null ? null : Array.AsReadOnly(fixedByStation[group.Key].ToArray())
+            }).ToArray();
+        var trackOrders = new TrackOrderIndex(request?.TrackOrders);
+        var sectionOrders = new ReadOnlyDictionary<string, int>(model.SectionPrecedenceVars.ToDictionary(item => item.Key,
+            item => item.Value.X >= 0.5 ? 1 : 0, StringComparer.OrdinalIgnoreCase));
+        bool requireTrackEvidence = request?.RequireTrackEvidence == true;
+        int? Headway(int leading, int following) =>
+            instance.TryGetRouteHeadwayRule(leading, following, out var rule) ? rule!.MinHeadwaySeconds : null;
 
-        IEnumerable<IGrouping<string, StationMicroRequirement>> groupedRequirements = allRequirements
-            .GroupBy(requirement => requirement.StationName, StringComparer.OrdinalIgnoreCase);
-
-        if (targetStations is not null && targetStations.Count > 0)
-        {
-            groupedRequirements = groupedRequirements
-                .Where(group => targetStations.Contains(group.Key));
-        }
-
-        List<StationLevelMicroSubproblemResult> stationResults = new();
-        List<MicroConflictExplanation> allConflicts = new();
-        List<MicroConflictExplanation> allRouteChoiceDiagnostics = new();
-
-        var trackIndex = new TrackOrderIndex(request?.TrackOrders);
-        var sectionOrders = model.SectionPrecedenceVars.ToDictionary(item => item.Key,
-            item => item.Value.X >= 0.5 ? 1 : 0, StringComparer.OrdinalIgnoreCase);
-        foreach (IGrouping<string, StationMicroRequirement> stationGroup in groupedRequirements)
-        {
-            double remaining=request?.RemainingSeconds?.Invoke()??double.PositiveInfinity;
-            if(remaining<=0) return new(false,stationResults,allConflicts,allRouteChoiceDiagnostics,MicroSolveStatus.Unknown);
-            MicroSearchOptions? options=double.IsFinite(remaining)?new(250_000,TimeSpan.FromSeconds(Math.Min(5,remaining))):null;
-            StationLevelMicroSubproblemResult result = SolveStation(model.Instance, sectionOrders, trackIndex, request?.RequireTrackEvidence == true, stationGroup.Key, stationGroup.ToList(),options,request?.FixedAssignments?.Where(w=>w.StationName.Equals(stationGroup.Key,StringComparison.OrdinalIgnoreCase)).ToArray(),request?.RemainingSeconds);
-            stationResults.Add(result);
-            allConflicts.AddRange(result.Conflicts);
-            allRouteChoiceDiagnostics.AddRange(result.RouteChoiceDiagnostics);
-        }
-
-        stationResults = stationResults
-            .OrderByDescending(item => item.Conflicts.Count)
-            .ThenBy(item => item.StationName, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        MicroSolveStatus overallStatus = stationResults.Any(result => result.AssignmentResult.Status == MicroSolveStatus.Unknown)
+        // The fixed-clock assignment solver is managed and single-threaded. Workers only see value inputs.
+        var evaluated = StationEvaluation.Run(stations, stationWorkers, remaining, (station, seconds) =>
+            SolveStation(sectionOrders, trackOrders, requireTrackEvidence, station.StationName, station.Requirements, Headway,
+                double.IsFinite(seconds) ? new(250_000, TimeSpan.FromSeconds(Math.Min(5, seconds))) : null,
+                station.FixedAssignments, remaining));
+        var stationResults = evaluated.OfType<StationLevelMicroSubproblemResult>().ToArray();
+        var allConflicts = stationResults.SelectMany(station => station.Conflicts).ToArray();
+        var allRouteChoiceDiagnostics = stationResults.SelectMany(station => station.RouteChoiceDiagnostics).ToArray();
+        MicroSolveStatus overallStatus = stationResults.Length != stations.Length ||
+            stationResults.Any(result => result.AssignmentResult.Status == MicroSolveStatus.Unknown)
             ? MicroSolveStatus.Unknown
-            : allConflicts.Count == 0
+            : allConflicts.Length == 0
                 ? MicroSolveStatus.Feasible
                 : MicroSolveStatus.ProvenInfeasible;
 
@@ -118,10 +121,21 @@ internal sealed class StationLevelMicroFeasibilitySlave
             overallStatus);
     }
 
+    /// <summary>Checks one fixed-clock station using its original route and track domains.</summary>
+    /// <param name="sectionOrders">Fixed section precedence bits from the incumbent.</param>
+    /// <param name="trackOrders">Read-only index of any saved physical order evidence.</param>
+    /// <param name="requireTrackEvidence">Whether the selected allocation must have saved physical orders.</param>
+    /// <param name="stationName">Business identifier of the station.</param>
+    /// <param name="requirements">Read-only station visits and their resource domains.</param>
+    /// <param name="headway">Directed lookup in the instance's fixed route headway table.</param>
+    /// <param name="options">Optional node and time limits for the station search.</param>
+    /// <param name="fixedAssignments">Optional saved choices to validate against the station domains.</param>
+    /// <param name="remaining">Thread-safe remaining overall time in seconds.</param>
+    /// <returns>The station assignments, conflict diagnostics and any infeasible core.</returns>
     private StationLevelMicroSubproblemResult SolveStation(
-        TimetablingInstance instance,
         IReadOnlyDictionary<string, int> sectionOrders, TrackOrderIndex trackOrders, bool requireTrackEvidence, string stationName,
-        IReadOnlyList<StationMicroRequirement> requirements,MicroSearchOptions? options=null,IReadOnlyList<VerifiedMicroAssignmentWitness>? fixedAssignments=null,Func<double>? remaining=null)
+        IReadOnlyList<StationMicroRequirement> requirements, Func<int, int, int?> headway, MicroSearchOptions? options,
+        IReadOnlyList<VerifiedMicroAssignmentWitness>? fixedAssignments, Func<double> remaining)
     {
         List<MicroConflictExplanation> conflicts = new();
         List<MicroConflictExplanation> routeChoiceDiagnostics = new();
@@ -176,7 +190,7 @@ internal sealed class StationLevelMicroFeasibilitySlave
             }
         }
 
-        conflicts.AddRange(CheckExactHeadways(instance, requirements, routeChoiceDiagnostics));
+        conflicts.AddRange(CheckExactHeadways(requirements, routeChoiceDiagnostics, headway));
         StationRouteTrackAssignmentResult assignmentResult = StationRouteTrackAssignmentSolver.Solve(
             requirements.Select(requirement =>
             {
@@ -200,10 +214,7 @@ internal sealed class StationLevelMicroFeasibilitySlave
                     requirement.OutgoingRoutes,
                     requirement.FeasibleTracks, sectionOrders, trackOrders, requireTrackEvidence);
             }).ToList(),
-            (leadingRouteId, followingRouteId) =>
-                instance.TryGetRouteHeadwayRule(leadingRouteId, followingRouteId, out RouteHeadwayRule? rule) && rule is not null
-                    ? rule.MinHeadwaySeconds
-                    : null,options,fixedAssignments,remaining);
+            headway, options, fixedAssignments, remaining);
 
         if (!assignmentResult.IsFeasible && assignmentResult.Status == MicroSolveStatus.ProvenInfeasible)
         {
@@ -487,10 +498,15 @@ internal sealed class StationLevelMicroFeasibilitySlave
             StopModeDomainResolver.Analyze(instance, train, stop));
     }
 
+    /// <summary>Checks exact headways between all pairs of visits to one fixed-clock station.</summary>
+    /// <param name="requirements">Station visits with event time and resource domains.</param>
+    /// <param name="routeChoiceDiagnostics">Destination for conflicts that depend on route choice.</param>
+    /// <param name="headway">Directed route headway lookup in seconds.</param>
+    /// <returns>Headway conflicts that remain under every route choice.</returns>
     private static List<MicroConflictExplanation> CheckExactHeadways(
-        TimetablingInstance instance,
         IReadOnlyList<StationMicroRequirement> requirements,
-        ICollection<MicroConflictExplanation> routeChoiceDiagnostics)
+        ICollection<MicroConflictExplanation> routeChoiceDiagnostics,
+        Func<int, int, int?> headway)
     {
         List<StationMicroEvent> events = new();
         foreach (StationMicroRequirement requirement in requirements)
@@ -551,10 +567,7 @@ internal sealed class StationLevelMicroFeasibilitySlave
                     first.CandidateRoutes,
                     second.CandidateRoutes,
                     realizedGap,
-                    (leadingRouteId, followingRouteId) =>
-                        instance.TryGetRouteHeadwayRule(leadingRouteId, followingRouteId, out RouteHeadwayRule? rule) && rule is not null
-                            ? rule.MinHeadwaySeconds
-                            : null);
+                    headway);
 
                 if (classification.Kind == RoutePairHeadwayClassificationKind.RouteChoiceRequired)
                 {

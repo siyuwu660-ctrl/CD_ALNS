@@ -16,7 +16,7 @@ internal sealed record CormanLbbdOptions(string OutputDirectory,double TotalSeco
     internal void Validate()
     {
         if(string.IsNullOrWhiteSpace(OutputDirectory) || new[]{TotalSeconds,MasterSeconds,SubproblemSeconds}.Any(x=>!double.IsFinite(x)||x<=0)
-            || AggregationCuts<0 || Seed<0 || Seed>2_000_000_000 || Threads<1 || MaximumRounds<1 || MaximumStationArcs<1)
+            || AggregationCuts<0 || Seed<0 || Seed>2_000_000_000 || Threads is < 1 or > SolverThreadOptions.Maximum || MaximumRounds<1 || MaximumStationArcs<1)
             throw new ArgumentException("Invalid Corman LBBD budget/options");
         StationEndpointOccupationPolicy.ResolveSavedSeconds(null,EndpointOccupationSeconds);
     }
@@ -39,7 +39,7 @@ internal static class CormanLbbdRunner
             if(arg=="--corman-lbbd")continue;
             int equal=arg.IndexOf('=');if(equal<0 || !values.TryAdd(arg[..equal],arg[(equal+1)..]))throw new ArgumentException("Malformed/duplicate Corman argument: "+arg);
         }
-        string[] allowed=["--dataset","--corman-output","--corman-total","--corman-master","--corman-subproblem","--corman-aggregation-cuts","--corman-seed","--corman-threads","--corman-max-rounds","--corman-max-station-arcs","--corman-objective","--endpoint-occupation-seconds","--workers"];
+        string[] allowed=["--dataset","--corman-output","--corman-total","--corman-master","--corman-subproblem","--corman-aggregation-cuts","--corman-seed","--corman-threads","--threads","--corman-max-rounds","--corman-max-station-arcs","--corman-objective","--endpoint-occupation-seconds","--workers"];
         if(values.Keys.Except(allowed).Any())throw new ArgumentException("Unsupported Corman argument; ALNS and saved-candidate inputs are not accepted");
         string Need(string key)=>values.TryGetValue(key,out var value)?value:throw new ArgumentException("Missing "+key);
         double D(string key,double fallback)=>values.TryGetValue(key,out var v)?double.Parse(v,CultureInfo.InvariantCulture):fallback;
@@ -47,7 +47,7 @@ internal static class CormanLbbdRunner
         string objectiveMode=values.GetValueOrDefault("--corman-objective","service-first");
         if(objectiveMode is not ("service-first" or "span-first"))throw new ArgumentException("Unknown Corman objective order");
         var options=new CormanLbbdOptions(Need("--corman-output"),D("--corman-total",43200),D("--corman-master",7200),
-            D("--corman-subproblem",7200),I("--corman-aggregation-cuts",0),I("--corman-seed",0),I("--corman-threads",4),
+            D("--corman-subproblem",7200),I("--corman-aggregation-cuts",0),I("--corman-seed",0),SolverThreadOptions.Parse(args,"--corman-threads="),
             I("--corman-max-rounds",100000),I("--corman-max-station-arcs",2_000_000),objectiveMode=="span-first",
             CheckerEndpointOccupationArgumentParser.Parse(args),RuntimeProvenance.ParseWorkers(args));
         options.Validate();var instance=new NormalizedDatasetLoader().Load(Path.GetFullPath(Need("--dataset")));
@@ -123,7 +123,7 @@ internal static class CormanLbbdRunner
                     if(ClosedQuotaCandidateRecovery.HasViolation(instance,snapshot))
                     {
                         var recoveredProof=Stages45JointVerifier.Verify(instance,snapshot,policy,Remaining,
-                            Math.Min(options.MasterSeconds,Remaining()),output,round,promotionSlots:0,endpointOccupationSeconds:options.EndpointOccupationSeconds);
+                            Math.Min(options.MasterSeconds,Remaining()),output,round,promotionSlots:0,endpointOccupationSeconds:options.EndpointOccupationSeconds,stationWorkers:options.Threads);
                         if(recoveredProof.JointFeasible && recoveredProof.Canonical is not null && recoveredProof.Readback?.Passed==true)
                         {
                             File.Copy(recoveredProof.Readback.SnapshotPath,Path.Combine(output,"best_joint.snapshot.json"));
@@ -201,7 +201,7 @@ internal static class CormanLbbdRunner
                 {
                     Progress("StrictJointVerification",new {assignments=witnesses.Count});
                     var proof=Stages45JointVerifier.Verify(instance,snapshot with { TrackOrders = trackOrders },policy,Remaining,Math.Min(300,Remaining()),output,round,
-                        promotionSlots:0,preferredAssignments:witnesses,endpointOccupationSeconds:options.EndpointOccupationSeconds);
+                        promotionSlots:0,preferredAssignments:witnesses,endpointOccupationSeconds:options.EndpointOccupationSeconds,stationWorkers:options.Threads);
                     if(!proof.JointFeasible || proof.Canonical is null || proof.Readback?.Passed!=true)
                         return Finish("UnknownJointVerification",proof.Status);
                     File.Copy(proof.Readback.SnapshotPath,Path.Combine(output,"best_joint.snapshot.json"));

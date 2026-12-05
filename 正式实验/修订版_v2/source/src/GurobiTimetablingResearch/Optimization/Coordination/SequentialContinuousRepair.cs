@@ -3,14 +3,16 @@ using GurobiTimetablingResearch.Domain;
 
 namespace GurobiTimetablingResearch.Optimization;
 
+internal sealed record SequentialRepairStage(string Name, string Status, double? Value);
+
 internal sealed record SequentialRepairResult(string Status, MasterSolutionSnapshot? Snapshot,
     int IntegerVariables, int SoftRows, int IncompatibleTrackPairs, double? MinimumSlackSeconds,
-    MasterValidationReport? MacroValidation = null);
+    MasterValidationReport? MacroValidation, IReadOnlyList<SequentialRepairStage> ObjectiveStages);
 
 /// <summary>Solves the fixed macro branch with soft station separations and exact lexicographic priorities.</summary>
 internal static class SequentialContinuousRepair
 {
-    /// <summary>Minimizes soft separation violation and then minimizes span at that total slack.</summary>
+    /// <summary>Minimizes slack and span, followed by service penalty and supplement when slack is zero within tolerance.</summary>
     /// <param name="instance">Input supplying all original hard macro constraints.</param>
     /// <param name="serviceWindows">The service-window policy of the macro stage.</param>
     /// <param name="branch">Initial macro integer decisions keyed by native variable name.</param>
@@ -50,6 +52,7 @@ internal static class SequentialContinuousRepair
 
         native.Update();
         GRBLinExpr totalSlack = new();
+        List<SequentialRepairStage> objectiveStages = [];
         int row = 0;
         foreach (SequentialSeparation separation in plan.Separations)
         {
@@ -69,19 +72,40 @@ internal static class SequentialContinuousRepair
         if (native.NumIntVars != 0 || native.NumGenConstrs != 0 || native.NumSOS != 0 || native.NumQConstrs != 0)
             throw new InvalidDataException("Sequential station repair requires a purely continuous linear macro branch.");
 
+        Dictionary<string, GRBLinExpr> originalObjectives = new(StringComparer.Ordinal);
+        for (int objectiveIndex = 0; objectiveIndex < native.NumObj; objectiveIndex++)
+        {
+            native.Set(GRB.IntParam.ObjNumber, objectiveIndex);
+            originalObjectives.Add(native.ObjNName, native.GetObjective(objectiveIndex));
+        }
+
         GRBLinExpr span = new();
         span.AddTerm(1, native.GetVarByName("global_last_arrival"));
         span.AddTerm(-1, native.GetVarByName("global_first_departure"));
         native.NumObj = 1;
         native.SetObjective(totalSlack, GRB.MINIMIZE);
-        string slackStatus = Optimize();
+        string slackStatus = Optimize("total_slack");
         if (slackStatus != "Optimal") return Result(slackStatus);
 
         double minimumSlack = Math.Max(0, native.ObjVal);
         native.AddConstr(totalSlack, GRB.LESS_EQUAL, minimumSlack, "sequential_minimum_total_slack");
         native.SetObjective(span, GRB.MINIMIZE);
-        string spanStatus = Optimize();
+        string spanStatus = Optimize("global_span");
         if (spanStatus != "Optimal") return Result(spanStatus, slack: minimumSlack);
+        if (minimumSlack <= TimetableTimePolicy.NumericToleranceSeconds)
+        {
+            native.AddConstr(span, GRB.LESS_EQUAL, native.ObjVal, "sequential_optimal_span");
+            if (originalObjectives.TryGetValue("service_window_penalty", out var penalty))
+            {
+                native.SetObjective(penalty, GRB.MINIMIZE);
+                string penaltyStatus = Optimize("service_window_penalty");
+                if (penaltyStatus != "Optimal") return Result(penaltyStatus, slack: minimumSlack);
+                native.AddConstr(penalty, GRB.LESS_EQUAL, native.ObjVal, "sequential_optimal_service_penalty");
+            }
+            native.SetObjective(originalObjectives["running_time_supplement"], GRB.MINIMIZE);
+            string supplementStatus = Optimize("running_time_supplement");
+            if (supplementStatus != "Optimal") return Result(supplementStatus, slack: minimumSlack);
+        }
 
         var validation = new MasterSolutionValidator().Validate(model);
         if (!validation.IsFeasible)
@@ -90,16 +114,19 @@ internal static class SequentialContinuousRepair
         return Result("Optimal", MasterSolutionSnapshot.Capture(model, endpointOccupationSeconds: endpointOccupationSeconds), minimumSlack);
 
         /// <summary>Solves one priority against the shared wall-clock deadline.</summary>
+        /// <param name="name">Recorded scalar objective name.</param>
         /// <returns>Optimal, budget expiration or the native unresolved status.</returns>
-        string Optimize()
+        string Optimize(string name)
         {
             double budget = remaining();
             if (budget <= 0) return "UnknownRepairBudget";
             native.Set(GRB.DoubleParam.TimeLimit, budget);
             model.Optimize();
-            return native.Status == GRB.Status.OPTIMAL ? "Optimal" :
+            string status = native.Status == GRB.Status.OPTIMAL ? "Optimal" :
                 native.Status == GRB.Status.TIME_LIMIT || remaining() <= 0 ? "UnknownRepairBudget" :
                 $"UnresolvedRepairNativeStatus_{native.Status}";
+            objectiveStages.Add(new(name, status, native.SolCount > 0 ? native.ObjVal : null));
+            return status;
         }
 
         /// <summary>Records LP evidence alongside a candidate, if both priorities completed.</summary>
@@ -110,6 +137,6 @@ internal static class SequentialContinuousRepair
         /// <returns>Status, updated clocks and model size evidence.</returns>
         SequentialRepairResult Result(string status, MasterSolutionSnapshot? candidate = null, double? slack = null,
             MasterValidationReport? validation = null) =>
-            new(status, candidate, native.NumIntVars, row, plan.IncompatibleTrackPairs, slack, validation);
+            new(status, candidate, native.NumIntVars, row, plan.IncompatibleTrackPairs, slack, validation, objectiveStages.ToArray());
     }
 }

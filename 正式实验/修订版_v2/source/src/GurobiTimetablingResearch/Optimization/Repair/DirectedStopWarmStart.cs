@@ -1,4 +1,5 @@
 using Gurobi;
+using GurobiTimetablingResearch.Domain;
 
 namespace GurobiTimetablingResearch.Optimization;
 
@@ -8,7 +9,13 @@ internal sealed record DirectedWarmStartAudit(bool Accepted,string Status,int Na
 
 internal static class DirectedStopWarmStart
 {
-    internal static DirectedWarmStartAudit Prepare(GRBModel target,double seconds,string logPath)
+    /// <summary>Repair the tentative discrete start in a bounded copy and validate its residuals.</summary>
+    /// <param name="target">Restricted repair model receiving the start.</param>
+    /// <param name="seconds">Preparation budget in seconds, including model construction.</param>
+    /// <param name="logPath">Native warm-start solve log path.</param>
+    /// <param name="threads">Maximum native solver threads from one through 64.</param>
+    /// <returns>Whether the bounded model produced a validated start and its diagnostics.</returns>
+    internal static DirectedWarmStartAudit Prepare(GRBModel target,double seconds,string logPath,int threads=SolverThreadOptions.Default)
     {
         var clock=System.Diagnostics.Stopwatch.StartNew();target.Update();
         var variables=target.GetVars();
@@ -33,7 +40,7 @@ internal static class DirectedStopWarmStart
         int free=preparation.GetVars().Count(v=>v.VType!=GRB.CONTINUOUS && v.LB!=v.UB);
         double remaining=seconds-clock.Elapsed.TotalSeconds;
         if(remaining<=0) return new(false,"UnknownPreparationBudget",0,clock.Elapsed.TotalSeconds,fixedCount,free);
-        DirectedFeasibilityRepair.ConfigurePolish(preparation,remaining);
+        DirectedFeasibilityRepair.ConfigurePolish(preparation,remaining,threads:threads);
         preparation.Set(GRB.IntParam.SolutionLimit,1);preparation.Set(GRB.IntParam.MIPFocus,1);
         preparation.Set(GRB.IntParam.OutputFlag,1);preparation.Set(GRB.IntParam.LogToConsole,0);preparation.Set(GRB.StringParam.LogFile,logPath);
         preparation.Optimize();int native=preparation.Status;

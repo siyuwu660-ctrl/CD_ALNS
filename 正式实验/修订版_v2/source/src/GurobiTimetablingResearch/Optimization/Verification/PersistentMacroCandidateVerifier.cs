@@ -10,6 +10,7 @@ internal sealed class PersistentMacroCandidateVerifier : IDisposable
 {
     private readonly TimetablingInstance _instance;
     private readonly ServiceWindowPolicy _policy;
+    private readonly int _threads;
     private BasicMilpModel? _carrier;
     private HashSet<string>? _stationEdgeKeys;
     private bool _disposed;
@@ -17,10 +18,14 @@ internal sealed class PersistentMacroCandidateVerifier : IDisposable
     /// <summary>Registers stable model inputs for lazy native construction on the first verification.</summary>
     /// <param name="instance">Full timetable instance shared by all candidates.</param>
     /// <param name="policy">Service windows shared by all candidates.</param>
-    internal PersistentMacroCandidateVerifier(TimetablingInstance instance, ServiceWindowPolicy policy)
+    /// <param name="threads">Maximum native solver threads from one through 64.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The thread count is outside the supported range.</exception>
+    internal PersistentMacroCandidateVerifier(TimetablingInstance instance, ServiceWindowPolicy policy,
+        int threads=SolverThreadOptions.Default)
     {
         _instance = instance;
         _policy = policy;
+        _threads = SolverThreadOptions.Validate(threads);
     }
 
     /// <summary>Gets the number of successful native builds, including the first build.</summary>
@@ -59,7 +64,7 @@ internal sealed class PersistentMacroCandidateVerifier : IDisposable
         try
         {
             result = FullMacroCandidateVerifier.VerifyCandidate(carrier, candidate, _policy, remainingSeconds,
-                solveSeconds, logPath, onVerified, clock, sourceFingerprint, temporaryRows);
+                solveSeconds, logPath, onVerified, clock, sourceFingerprint, _threads, temporaryRows);
         }
         finally
         {

@@ -15,9 +15,22 @@ internal static class ClosedQuotaCandidateRecovery
             return count < rule.MinStops || count > rule.MaxStops;
         });
 
+    /// <summary>Try a bounded recovery for a candidate with a closed quota-window boundary mismatch.</summary>
+    /// <param name="instance">Complete timetable and station quotas.</param>
+    /// <param name="candidate">Candidate timetable with physical clocks in seconds.</param>
+    /// <param name="policy">Service windows used by the recovered timetable.</param>
+    /// <param name="remaining">Reports remaining caller budget in seconds.</param>
+    /// <param name="seconds">Maximum recovery effort in seconds.</param>
+    /// <param name="attemptedSignatures">Previously tried candidate and boundary decisions.</param>
+    /// <param name="logPath">Path whose parent contains the recovery log and journal.</param>
+    /// <param name="threads">Maximum native solver threads from one through 64.</param>
+    /// <returns>A verified macro candidate if recovered, otherwise null.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The thread count is outside the supported range.</exception>
     internal static MasterSolutionSnapshot? TryRecover(TimetablingInstance instance, MasterSolutionSnapshot candidate,
-        ServiceWindowPolicy policy, Func<double> remaining, double seconds, ISet<string> attemptedSignatures, string logPath)
+        ServiceWindowPolicy policy, Func<double> remaining, double seconds, ISet<string> attemptedSignatures, string logPath,
+        int threads=SolverThreadOptions.Default)
     {
+        SolverThreadOptions.Validate(threads);
         var clock = System.Diagnostics.Stopwatch.StartNew();
         double budget = Math.Min(seconds, Math.Min(30, Math.Max(0, remaining()) * .5));
         double Left() => Math.Min(budget - clock.Elapsed.TotalSeconds, remaining());
@@ -70,6 +83,7 @@ internal static class ClosedQuotaCandidateRecovery
         recovery.Model.Set(GRB.IntParam.LogToConsole,0);
         recovery.Model.Set(GRB.StringParam.LogFile,Path.Combine(directory,"closed_quota_recovery.log"));
         recovery.Model.Set(GRB.IntParam.SolutionLimit,1);
+        recovery.Model.Set(GRB.IntParam.Threads,threads);
         recovery.Model.Set(GRB.DoubleParam.TimeLimit,Left());
         recovery.Optimize();
         if (!recovery.HasIncumbentSolution || Left() <= 0) return null;

@@ -7,21 +7,53 @@
   "results": "results",
   "wallClockGraceSeconds": 120,
   "validationSeconds": 600,
-  "ablationSeeds": [
-    0,
-    1,
-    2,
-    3,
-    4,
-    5
-  ],
-  "jzEndpointSensitivitySeconds": [
-    300
-  ],
+  "originalArchives": {
+    "standard": "服务器运行包_Gurobi10.0.1.zip",
+    "quota": "京张配额与SP权衡_京沪三小例Gap补强_含五种子质量_WinPS4.0_Gurobi10.0.1.zip",
+    "waves": "京沪seed4补齐与十二波次Gap_WinPS4.0服务器包_Gurobi10.0.1_20261201.zip"
+  },
+  "sensitivity": {
+    "total": 3000,
+    "macro": 600,
+    "jzSpanCapsSeconds": [
+      33000,
+      41000,
+      50000
+    ]
+  },
+  "ablation": {
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "jhRepairModes": [
+      "full",
+      "shallow",
+      "neutral"
+    ],
+    "jzVariants": [
+      "guided",
+      "no-quota",
+      "no-retiming",
+      "random-train"
+    ],
+    "jzTotal": 3600,
+    "jzMacro": 600,
+    "jzEndpointSeconds": [
+      120,
+      300
+    ]
+  },
   "cases": [
     {
       "id": "SMALL",
       "path": "data/SMALL_5S_30T_ONEWAY_V3",
+      "corridor": "SMALL",
+      "sourceArchive": "standard",
       "total": 3600,
       "reserve": 30,
       "macro": 600,
@@ -33,7 +65,9 @@
     {
       "id": "JZ",
       "path": "data/JZ",
-      "total": 21600,
+      "corridor": "JZ",
+      "sourceArchive": "standard",
+      "total": 10800,
       "reserve": 600,
       "macro": 3600,
       "bound": 0,
@@ -44,11 +78,195 @@
     {
       "id": "JH",
       "path": "data/JH",
+      "corridor": "JH",
+      "sourceArchive": "standard",
       "total": 21600,
       "reserve": 600,
       "macro": 3600,
       "bound": 0,
       "trains": 101,
+      "stations": 29,
+      "stationQuotas": 21
+    },
+    {
+      "id": "JZ_quota_half",
+      "path": "data/half/JZ",
+      "corridor": "JZ",
+      "sourceArchive": "quota",
+      "total": 3000,
+      "reserve": 600,
+      "macro": 600,
+      "bound": 0,
+      "trains": 60,
+      "stations": 12,
+      "stationQuotas": 5
+    },
+    {
+      "id": "JZ_quota_one_half",
+      "path": "data/one_half/JZ",
+      "corridor": "JZ",
+      "sourceArchive": "quota",
+      "total": 3000,
+      "reserve": 600,
+      "macro": 600,
+      "bound": 0,
+      "trains": 60,
+      "stations": 12,
+      "stationQuotas": 5
+    },
+    {
+      "id": "JZ_pk15_w6",
+      "path": "data/JZ_pk15_w6",
+      "corridor": "JZ",
+      "sourceArchive": "waves",
+      "total": 1800,
+      "reserve": 35,
+      "macro": 400,
+      "bound": 0,
+      "trains": 15,
+      "stations": 12,
+      "stationQuotas": 5
+    },
+    {
+      "id": "JZ_pk20_w6",
+      "path": "data/JZ_pk20_w6",
+      "corridor": "JZ",
+      "sourceArchive": "waves",
+      "total": 1800,
+      "reserve": 40,
+      "macro": 412,
+      "bound": 0,
+      "trains": 20,
+      "stations": 12,
+      "stationQuotas": 5
+    },
+    {
+      "id": "JZ_pk25_w6",
+      "path": "data/JZ_pk25_w6",
+      "corridor": "JZ",
+      "sourceArchive": "waves",
+      "total": 1800,
+      "reserve": 45,
+      "macro": 409,
+      "bound": 0,
+      "trains": 25,
+      "stations": 12,
+      "stationQuotas": 5
+    },
+    {
+      "id": "JZ_w2_15",
+      "path": "data/JZ_w2_15",
+      "corridor": "JZ",
+      "sourceArchive": "waves",
+      "total": 1800,
+      "reserve": 35,
+      "macro": 400,
+      "bound": 0,
+      "trains": 15,
+      "stations": 12,
+      "stationQuotas": 5
+    },
+    {
+      "id": "JZ_w2_20",
+      "path": "data/JZ_w2_20",
+      "corridor": "JZ",
+      "sourceArchive": "waves",
+      "total": 1800,
+      "reserve": 40,
+      "macro": 412,
+      "bound": 0,
+      "trains": 20,
+      "stations": 12,
+      "stationQuotas": 5
+    },
+    {
+      "id": "JZ_w2_25",
+      "path": "data/JZ_w2_25",
+      "corridor": "JZ",
+      "sourceArchive": "waves",
+      "total": 1800,
+      "reserve": 45,
+      "macro": 409,
+      "bound": 0,
+      "trains": 25,
+      "stations": 12,
+      "stationQuotas": 5
+    },
+    {
+      "id": "JH_aft15_w10",
+      "path": "data/JH_aft15_w10",
+      "corridor": "JH",
+      "sourceArchive": "waves",
+      "total": 3600,
+      "reserve": 45,
+      "macro": 700,
+      "bound": 0,
+      "trains": 15,
+      "stations": 29,
+      "stationQuotas": 21
+    },
+    {
+      "id": "JH_aft20_w10",
+      "path": "data/JH_aft20_w10",
+      "corridor": "JH",
+      "sourceArchive": "waves",
+      "total": 3600,
+      "reserve": 50,
+      "macro": 600,
+      "bound": 0,
+      "trains": 20,
+      "stations": 29,
+      "stationQuotas": 21
+    },
+    {
+      "id": "JH_aft25_w10",
+      "path": "data/JH_aft25_w10",
+      "corridor": "JH",
+      "sourceArchive": "waves",
+      "total": 3600,
+      "reserve": 50,
+      "macro": 488,
+      "bound": 0,
+      "trains": 25,
+      "stations": 29,
+      "stationQuotas": 21
+    },
+    {
+      "id": "JH_w2_15",
+      "path": "data/JH_w2_15",
+      "corridor": "JH",
+      "sourceArchive": "waves",
+      "total": 3600,
+      "reserve": 45,
+      "macro": 700,
+      "bound": 0,
+      "trains": 15,
+      "stations": 29,
+      "stationQuotas": 21
+    },
+    {
+      "id": "JH_w2_20",
+      "path": "data/JH_w2_20",
+      "corridor": "JH",
+      "sourceArchive": "waves",
+      "total": 3600,
+      "reserve": 50,
+      "macro": 600,
+      "bound": 0,
+      "trains": 20,
+      "stations": 29,
+      "stationQuotas": 21
+    },
+    {
+      "id": "JH_w2_25",
+      "path": "data/JH_w2_25",
+      "corridor": "JH",
+      "sourceArchive": "waves",
+      "total": 3600,
+      "reserve": 50,
+      "macro": 488,
+      "bound": 0,
+      "trains": 25,
       "stations": 29,
       "stationQuotas": 21
     }

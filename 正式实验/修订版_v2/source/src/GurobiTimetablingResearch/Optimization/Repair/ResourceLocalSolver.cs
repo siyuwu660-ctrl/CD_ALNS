@@ -3,7 +3,7 @@ using GurobiTimetablingResearch.Domain;
 
 namespace GurobiTimetablingResearch.Optimization;
 
-internal sealed record ResourceLocalOptions(double Seconds,string LogPath,int Seed=0,bool RequireZeroMicro=false,double DiagnosticSeconds=5,bool BoundedAlnsConstruction=false,ResourceGuidanceCaps? Guidance=null,bool ExploreStructure=false,bool AdaptiveQualityBudget=false,bool StopAtZeroMicro=false,double? QualityPatienceSeconds=null, int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
+internal sealed record ResourceLocalOptions(double Seconds,string LogPath,int Seed=0,bool RequireZeroMicro=false,double DiagnosticSeconds=5,bool BoundedAlnsConstruction=false,ResourceGuidanceCaps? Guidance=null,bool ExploreStructure=false,bool AdaptiveQualityBudget=false,bool StopAtZeroMicro=false,double? QualityPatienceSeconds=null, int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds, int Threads=SolverThreadOptions.Default)
 {
     /// <summary>Stops after building and measuring the local model, before any optimization.</summary>
     internal bool BuildOnly { get; init; }
@@ -43,6 +43,7 @@ internal static class ResourceLocalSolver
     internal static ResourceLocalResult Solve(ResourceMacroTemplate template,MasterSolutionSnapshot snapshot,
         ResourceNeighborhood neighborhood,ResourceConflictProfile profile,ResourceLocalOptions options,Func<double>? remaining=null)
     {
+        SolverThreadOptions.Validate(options.Threads);
         if(!double.IsFinite(options.Seconds) || options.Seconds<=0 || options.Seed<0) throw new ArgumentOutOfRangeException(nameof(options));
         StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds,options.EndpointOccupationSeconds);
         StationEndpointOccupationPolicy.ResolveSavedSeconds(profile.EndpointOccupationSeconds,options.EndpointOccupationSeconds);
@@ -143,7 +144,7 @@ internal static class ResourceLocalSolver
                 BuildStats = new(model.NumConstrs,model.NumIntVars,model.Status,model.SolCount)
             };
         }
-        model.Set(GRB.IntParam.Threads,4);model.Set(GRB.IntParam.Seed,options.Seed);model.Set(GRB.IntParam.MIPFocus,1);
+        model.Set(GRB.IntParam.Threads,options.Threads);model.Set(GRB.IntParam.Seed,options.Seed);model.Set(GRB.IntParam.MIPFocus,1);
         // Match the unchanged full-candidate carrier's numerical contract. Fixed outside
         // events can carry sub-microsecond residuals accepted by that original verifier.
         ConfigureNumerics(model);
@@ -211,7 +212,7 @@ internal static class ResourceLocalSolver
                 p.Variable.Start=p.Value;
                 if(p.Variable.VType!=GRB.CONTINUOUS) p.Variable.LB=p.Variable.UB=Math.Round(p.Value);
             }
-            DirectedFeasibilityRepair.ConfigurePolish(model,Math.Max(.01,Left()));
+            DirectedFeasibilityRepair.ConfigurePolish(model,Math.Max(.01,Left()),threads:options.Threads);
             model.Set(GRB.DoubleParam.FeasibilityTol,1e-6);
             model.Set(GRB.StringParam.LogFile,options.LogPath+".polish.log");var polish=System.Diagnostics.Stopwatch.StartNew();model.Optimize();polish.Stop();polishSeconds=polish.Elapsed.TotalSeconds;
         }

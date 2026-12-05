@@ -6,7 +6,7 @@ namespace GurobiTimetablingResearch.Optimization;
 internal sealed record DirectedRepairOptions(double Seconds,string LogPath,bool Elastic=true,int Seed=0,
     bool StabilizeTimes=true,double? MovementRadiusSeconds=600,IReadOnlySet<string>? FreeStopIds=null,int MaxStopChanges=6,bool FeasibilityFirst=false,
     bool FixUnreleasedOrders=false,bool FixAllOrders=false,bool StopAtZeroElastic=true,bool CapturePropagationIis=false,
-    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds);
+    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds,int Threads=SolverThreadOptions.Default);
 internal sealed record DirectedRepairResult(string Status,MasterSolutionSnapshot? Candidate,double? ElasticDeficitSeconds,
     double? UnknownSupportAmount,double BuildSeconds,double SolveSeconds,int NativeStatus,PartialDiscreteCompileAudit? Audit,
     IReadOnlyDictionary<string,double> ElasticRows,double PolishSeconds=0,int? PolishNativeStatus=null,
@@ -64,6 +64,7 @@ internal static class DirectedFeasibilityRepair
         IReadOnlyList<ConditionalMacroTimeCut>? timeCuts=null,bool microRepair=false,bool fixFeedbackOrders=false,DirectedRepairModelCache? modelCache=null,
         IReadOnlyCollection<SectionConflictEdgeRequest>? localReleasedEdges = null)
     {
+        SolverThreadOptions.Validate(options.Threads);
         if(!double.IsFinite(options.Seconds) || options.Seconds<=0 || options.Seed<0) throw new ArgumentException("Invalid repair budget.");
         if(options.MovementRadiusSeconds is double radius && (!double.IsFinite(radius) || radius<0))
             throw new ArgumentException("Invalid temporary retiming radius.");
@@ -221,11 +222,11 @@ internal static class DirectedFeasibilityRepair
         if(Remaining()<=0) return Empty("UnknownBudgetDuringCompile",0,compact.Audit);
         if(changedTrains.Count>0 && options.FreeStopIds is not { Count:>0 })
         {
-            warmStart=DirectedStopWarmStart.Prepare(compact.Model,Math.Min(60,Remaining()*.15),options.LogPath+".warmstart.log");
+            warmStart=DirectedStopWarmStart.Prepare(compact.Model,Math.Min(60,Remaining()*.15),options.LogPath+".warmstart.log",threads:options.Threads);
             Stages45Runner.Write(Path.GetDirectoryName(options.LogPath)!,Path.GetFileName(options.LogPath)+".warmstart.json",warmStart);
             if(Remaining()<=0) return Empty("UnknownBudgetDuringWarmStart",0,compact.Audit);
         }
-        compact.Model.Set(GRB.IntParam.Threads,4);compact.Model.Set(GRB.IntParam.Seed,options.Seed);
+        compact.Model.Set(GRB.IntParam.Threads,options.Threads);compact.Model.Set(GRB.IntParam.Seed,options.Seed);
         compact.Model.Set(GRB.IntParam.MIPFocus,1);compact.Model.Set(GRB.DoubleParam.TimeLimit,Math.Max(.01,Remaining()-Math.Min(30,options.Seconds*.25)));
         if(options.FeasibilityFirst) compact.Model.Set(GRB.IntParam.SolutionLimit,1);
         compact.Model.Set(GRB.IntParam.OutputFlag,1);compact.Model.Set(GRB.IntParam.LogToConsole,0);compact.Model.Set(GRB.StringParam.LogFile,options.LogPath);
@@ -252,7 +253,7 @@ internal static class DirectedFeasibilityRepair
         var compactObjectives=ObjectiveValues(compact.Model);
         var polish=System.Diagnostics.Stopwatch.StartNew();
         PrepareRepairCarrier(source.Model,compact);
-        ConfigurePolish(source.Model,Math.Max(.01,Remaining()));
+        ConfigurePolish(source.Model,Math.Max(.01,Remaining()),threads:options.Threads);
         source.Model.Set(GRB.IntParam.OutputFlag,1);source.Model.Set(GRB.IntParam.LogToConsole,0);
         source.Model.Set(GRB.StringParam.LogFile,options.LogPath+".polish.log");source.Optimize();polish.Stop();
         if(!source.HasIncumbentSolution) return Empty("UnknownRepairCarrier",compact.Model.Status,compact.Audit,solve.Elapsed.TotalSeconds)
@@ -302,14 +303,19 @@ internal static class DirectedFeasibilityRepair
             movement.AddTerm(1,deviation);return true;
         }
     }
-    internal static void ConfigurePolish(GRBModel model,double seconds)
+    /// <summary>Configure accurate fixed-discrete polishing within the remaining native budget.</summary>
+    /// <param name="model">Native repair model to polish.</param>
+    /// <param name="seconds">Native time limit in seconds.</param>
+    /// <param name="threads">Maximum native solver threads from one through 64.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The thread count is outside the supported range.</exception>
+    internal static void ConfigurePolish(GRBModel model,double seconds,int threads=SolverThreadOptions.Default)
     {
         // Solve more accurately than the unchanged snapshot acceptance tolerance.
         // A numerically invalid incumbent is rejected, never clipped into feasibility.
         model.Set(GRB.DoubleParam.FeasibilityTol,1e-8);
         model.Set(GRB.DoubleParam.OptimalityTol,1e-8);
         model.Set(GRB.IntParam.NumericFocus,3);
-        model.Set(GRB.IntParam.Threads,4);
+        model.Set(GRB.IntParam.Threads,SolverThreadOptions.Validate(threads));
         model.Set(GRB.DoubleParam.TimeLimit,seconds);
         model.Set(GRB.IntParam.SolutionLimit,int.MaxValue);
         model.Set(GRB.DoubleParam.MIPGap,0);

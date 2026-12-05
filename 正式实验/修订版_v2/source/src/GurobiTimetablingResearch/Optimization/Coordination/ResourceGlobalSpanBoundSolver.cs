@@ -11,9 +11,13 @@ internal sealed record ResourceSpanBoundResult(string Status,double? LowerBoundS
 /// snapshot, local radius, fixed stop pattern, trust region or heuristic repair cut.
 /// Soft windows can be omitted because their nonnegative slacks have no hard cap.
 /// </summary>
-internal sealed class ResourceGlobalSpanBoundSolver(TimetablingInstance instance,int seed=0) : IDisposable
+/// <param name="instance">Original timetable instance with all macro constraints.</param>
+/// <param name="seed">Native random seed for the bound passes.</param>
+/// <param name="threads">Maximum native solver threads from one through 64.</param>
+internal sealed class ResourceGlobalSpanBoundSolver(TimetablingInstance instance,int seed=0,int threads=SolverThreadOptions.Default) : IDisposable
 {
     internal const string BoundScope="SameInstance_OriginalFullMacroRelaxation_SingleGlobalSpan_NoLocalFixings";
+    private readonly int _threads = SolverThreadOptions.Validate(threads);
     private BasicMilpModel? source;
     internal ResourceSpanBoundResult Solve(double seconds,Func<double> remainingSeconds,string logPath)
     {
@@ -26,7 +30,7 @@ internal sealed class ResourceGlobalSpanBoundSolver(TimetablingInstance instance
             source=new BasicMilpModelBuilder(instance,neighborRadius:int.MaxValue,
                 serviceWindows:ServiceWindowPolicy.Disabled,screenTemporalPrecedence:true).Build();
             var model=source.Model;ConfigureSingleSpanObjective(model);
-            model.Set(GRB.IntParam.Threads,4);model.Set(GRB.IntParam.Seed,seed);
+            model.Set(GRB.IntParam.Threads,_threads);model.Set(GRB.IntParam.Seed,seed);
             model.Set(GRB.IntParam.MIPFocus,3);
             model.Set(GRB.IntParam.NumericFocus,2);model.Set(GRB.DoubleParam.FeasibilityTol,1e-6);
             model.Set(GRB.DoubleParam.IntFeasTol,1e-8);

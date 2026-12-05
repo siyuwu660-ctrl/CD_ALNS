@@ -33,12 +33,22 @@ internal sealed record SavedStationEventIdentity(
 
 internal static class SavedJointSnapshotVerifier
 {
+    /// <summary>Rebuilds the fixed Macro carrier and revalidates the exact saved station assignments.</summary>
+    /// <param name="instance">Normalized instance corresponding to the saved candidate.</param>
+    /// <param name="snapshotPath">Path of the immutable candidate and resource certificate.</param>
+    /// <param name="outputDirectory">Destination for the verification reports.</param>
+    /// <param name="runningTimeSupplementRatio">Maximum running-time supplement ratio in the rebuilt carrier.</param>
+    /// <param name="endpointOccupationSeconds">Expected endpoint occupation policy, or null to use the saved policy.</param>
+    /// <param name="remainingSeconds">Optional remaining overall time in seconds.</param>
+    /// <param name="serviceWindows">Service-window policy for the Macro carrier.</param>
+    /// <param name="stationWorkers">Station worker budget, also used as the sequential Macro carrier thread budget.</param>
+    /// <returns>The strict fixed-candidate replay verdict and its evidence paths.</returns>
     internal static SavedJointSnapshotVerificationResult Run(
         TimetablingInstance instance,
         string snapshotPath,
         string outputDirectory,
         double runningTimeSupplementRatio,
-        int? endpointOccupationSeconds=null,Func<double>? remainingSeconds=null,ServiceWindowPolicy? serviceWindows=null)
+        int? endpointOccupationSeconds=null,Func<double>? remainingSeconds=null,ServiceWindowPolicy? serviceWindows=null, int stationWorkers = 1)
     {
         ArgumentNullException.ThrowIfNull(instance);
         string fullSnapshotPath = Path.GetFullPath(snapshotPath);
@@ -63,13 +73,13 @@ internal static class SavedJointSnapshotVerifier
             snapshot,
             runningTimeSupplementRatio,
             stationEdges: savedStationEdges,
-            endpointOccupationSeconds: endpointSeconds,remainingSeconds:remainingSeconds,serviceWindows:serviceWindows);
+            endpointOccupationSeconds: endpointSeconds,remainingSeconds:remainingSeconds,serviceWindows:serviceWindows, threads: Math.Max(1, stationWorkers));
         var fixedRequest = new MicroFeasibilitySlaveRequest(RemainingSeconds: remainingSeconds, FixedAssignments: assignments,
             TrackOrders: snapshot.TrackOrders, RequireTrackEvidence: true);
         StationLevelMicroFeasibilitySlaveResult stationAnalysis =
-            CheckerMicroValidationFactory.CreateSlave(endpointSeconds).Solve(carrier.Model, fixedRequest);
+            CheckerMicroValidationFactory.CreateSlave(endpointSeconds).Solve(carrier.Model, fixedRequest, stationWorkers);
         MicroFeasibilityReport independentMicro =
-            CheckerMicroValidationFactory.CreateChecker(endpointSeconds).Validate(carrier.Model, fixedRequest);
+            CheckerMicroValidationFactory.CreateChecker(endpointSeconds).Validate(carrier.Model, fixedRequest, stationWorkers);
         VerifiedMicroAssignmentValidationReport fixedValidation =
             VerifiedMicroAssignmentValidator.Validate(
                 instance,
@@ -120,6 +130,7 @@ internal static class SavedJointSnapshotVerifier
             candidateFingerprint,
             runningTimeSupplementRatio,
             endpointOccupationSeconds = endpointSeconds,
+            stationWorkers = Math.Max(1, stationWorkers),
             savedStationEventEdgeCount = savedStationEdges.Count,
             expectedAssignmentCount,
             savedAssignmentCount = assignments.Count,

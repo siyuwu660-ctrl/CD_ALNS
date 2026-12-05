@@ -8,8 +8,11 @@ namespace GurobiTimetablingResearch.Optimization;
 /// <param name="disableQuotaExpansion">Whether quota-driven releases are omitted.</param>
 /// <param name="randomTrainNeighborhood">Whether train selection is uniform within the selected size tier.</param>
 /// <param name="seed">Run seed used for repeatable random train samples.</param>
+/// <param name="neutralFeasibility">Whether to use station and time proximity before joint acceptance.</param>
+/// <param name="shallowTightSupport">Whether to use the reduced traversal depth for blocking actions.</param>
 internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, bool quotaControl = false,
-    bool disableQuotaExpansion = false, bool randomTrainNeighborhood = false, int seed = 0)
+    bool disableQuotaExpansion = false, bool randomTrainNeighborhood = false, int seed = 0,
+    bool neutralFeasibility = false, bool shallowTightSupport = false)
 {
     private readonly Dictionary<ResourceAlnsAction,ResourceNeighborhood> prepared=[];
     internal IReadOnlyList<ResourceTightLink> BlockingLinks { get; set; }=[];
@@ -101,11 +104,21 @@ internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, boo
             throw new ArgumentOutOfRangeException(nameof(FeasibilityRadiusCap));
         var core=quality?ResourceSpanNeighborhood.Select(instance,snapshot,round,regime,remaining,allowStopChanges:legacy?null:true, quotaControl: quotaControl, disableQuotaExpansion: disableQuotaExpansion):
             ResourceNeighborhood.Select(instance,snapshot,profile,round,regime,remaining, prioritizeOvertaking: true, quotaControl: quotaControl,
-                disableQuotaExpansion: disableQuotaExpansion);
+                disableQuotaExpansion: disableQuotaExpansion, neutral: neutralFeasibility);
         return !quality && FeasibilityRadiusCap is double cap
             ?core with {RadiusSeconds=Math.Min(core.RadiusSeconds??cap,cap)}:core;
     }
 
+    /// <summary>Apply an adaptive action to its base neighborhood before deduplication.</summary>
+    /// <param name="snapshot">Anchor timetable in seconds.</param>
+    /// <param name="profile">Station conflict profile for conflict-guided boundary selection.</param>
+    /// <param name="core">Base released scope.</param>
+    /// <param name="direction">Adaptive action to materialize.</param>
+    /// <param name="scale">One-based size tier.</param>
+    /// <param name="remaining">Optional remaining construction budget in seconds.</param>
+    /// <param name="quality">Whether the first strict joint timetable has been accepted.</param>
+    /// <returns>The focused scope, or null when the direction is inapplicable.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The adaptive action is unsupported.</exception>
     private ResourceNeighborhood? Focused(MasterSolutionSnapshot snapshot,ResourceConflictProfile profile,ResourceNeighborhood core,
         ResourceAlnsOperator direction,int scale,Func<double>? remaining,bool quality)
         =>direction switch
@@ -116,9 +129,9 @@ internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, boo
                 FreeSectionOrderKeys=new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                 FreeStationOrderKeys=new HashSet<string>(StringComparer.OrdinalIgnoreCase) },
             ResourceAlnsOperator.Quota=>Quota(snapshot,profile,core,scale,remaining),
-            ResourceAlnsOperator.Boundary=>Boundary(snapshot,profile,core,scale,remaining),
+            ResourceAlnsOperator.Boundary=>Boundary(snapshot,profile,core,scale,remaining,neutralFeasibility && !quality),
             ResourceAlnsOperator.Blocking=>ResourceTightSupport.ExpandWithQuota(instance,snapshot,core,BlockingLinks,scale,remaining,
-                fromReleasedEvents:!quality, quotaControl: quotaControl, disableQuotaExpansion: disableQuotaExpansion),
+                fromReleasedEvents:!quality, quotaControl: quotaControl, disableQuotaExpansion: disableQuotaExpansion, shallow: shallowTightSupport),
             _=>throw new ArgumentOutOfRangeException(nameof(direction))
         };
 
@@ -143,19 +156,28 @@ internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, boo
             MaxStopChanges=Math.Max(core.MaxStopChanges,Math.Min(support.FreeStopIds.Count,new[]{4,8,12}[scale-1])) };
     }
 
-    private ResourceNeighborhood? Boundary(MasterSolutionSnapshot snapshot,ResourceConflictProfile profile,ResourceNeighborhood core,int scale,Func<double>? remaining)
+    /// <summary>Add nearby trains and timing support across the released-scope boundary.</summary>
+    /// <param name="snapshot">Anchor timetable in seconds.</param>
+    /// <param name="profile">Station conflicts used in conflict-guided selection.</param>
+    /// <param name="core">Base released scope.</param>
+    /// <param name="scale">One-based size tier.</param>
+    /// <param name="remaining">Optional remaining construction budget in seconds.</param>
+    /// <param name="neutral">Whether to rank nearby trains solely by time proximity.</param>
+    /// <returns>The expanded scope, or null when no train can be added.</returns>
+    private ResourceNeighborhood? Boundary(MasterSolutionSnapshot snapshot,ResourceConflictProfile profile,ResourceNeighborhood core,
+        int scale,Func<double>? remaining,bool neutral)
     {
         var trains=core.FreeTimeStopIds.Select(id=>instance.StopsById[id].TrainIndex).ToHashSet();
         int extra=new[]{2,4,6}[scale-1],limit=Math.Min(32,Math.Max(new[]{12,20,32}[scale-1],trains.Count)+extra);
         if(trains.Count>=limit) return null;
         var seeds=core.SeedStopIds.Select(id=>instance.StopsById[id]).ToArray();
-        var crossing=profile.Conflicts.Where(c=>core.FreeTimeStopIds.Contains(c.FirstStopId)!=core.FreeTimeStopIds.Contains(c.SecondStopId))
+        var crossing=neutral?null:profile.Conflicts.Where(c=>core.FreeTimeStopIds.Contains(c.FirstStopId)!=core.FreeTimeStopIds.Contains(c.SecondStopId))
             .Select(c=>(Id:core.FreeTimeStopIds.Contains(c.FirstStopId)?c.SecondStopId:c.FirstStopId,c.Seconds))
             .GroupBy(p=>p.Id).ToDictionary(g=>g.Key,g=>g.Sum(p=>p.Seconds),StringComparer.OrdinalIgnoreCase);
         var neighbors=instance.TrainStops.Where(s=>!trains.Contains(s.TrainIndex))
             .Select(s=>new { Stop=s,Distance=seeds.Where(seed=>seed.StationName.Equals(s.StationName,StringComparison.OrdinalIgnoreCase))
                 .Select(seed=>Math.Abs(Time(seed.StopId)-Time(s.StopId))).DefaultIfEmpty(double.PositiveInfinity).Min() })
-            .Where(p=>double.IsFinite(p.Distance)).OrderByDescending(p=>crossing.GetValueOrDefault(p.Stop.StopId))
+            .Where(p=>double.IsFinite(p.Distance)).OrderByDescending(p=>crossing?.GetValueOrDefault(p.Stop.StopId)??0)
             .ThenBy(p=>p.Distance).ThenBy(p=>p.Stop.StopId,StringComparer.Ordinal).ToArray();
         var times=core.FreeTimeStopIds.ToHashSet(StringComparer.OrdinalIgnoreCase);int added=0;
         foreach(var neighbor in neighbors)

@@ -23,7 +23,8 @@ public sealed class ValidatedSnapshotCarrierBuilder
         IReadOnlyList<SectionConflictEdgeRequest>? sectionEdges = null,
         IReadOnlyList<StationEventConflictCandidate>? stationEdges = null,
         IReadOnlyList<PromotedMicroComponent>? promotedComponents = null,
-        int endpointOccupationSeconds = StationEndpointOccupationPolicy.DefaultSeconds,Func<double>? remainingSeconds=null,ServiceWindowPolicy? serviceWindows=null)
+        int endpointOccupationSeconds = StationEndpointOccupationPolicy.DefaultSeconds, Func<double>? remainingSeconds = null,
+        ServiceWindowPolicy? serviceWindows = null, int threads = SolverThreadOptions.Default)
     {
         ArgumentNullException.ThrowIfNull(instance);
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -83,6 +84,7 @@ public sealed class ValidatedSnapshotCarrierBuilder
             StationQuotaWindowPolicy.FixSnapshotCategories(model, snapshot);
 
             model.Model.Set(GRB.IntParam.OutputFlag, 0);
+            model.Model.Set(GRB.IntParam.Threads, SolverThreadOptions.Validate(threads));
             model.Model.Set(GRB.IntParam.SolutionLimit, 1);
             model.Model.Set(GRB.DoubleParam.TimeLimit, Math.Min(5.0,Math.Max(0.001,remainingSeconds?.Invoke()??5.0)));
             model.Optimize();

@@ -9,19 +9,40 @@ internal sealed record Stages45JointProof(bool CompleteMacro,bool JointFeasible,
 
 internal static class Stages45JointVerifier
 {
+    /// <summary>Checks Macro completion, both station verdicts and strict saved replay for the candidate.</summary>
+    /// <param name="instance">Normalized timetable instance.</param>
+    /// <param name="candidate">Proposed Macro clocks, stop pattern and order evidence.</param>
+    /// <param name="policy">Service-window policy for objective and carrier checks.</param>
+    /// <param name="remaining">Remaining overall verification budget in seconds.</param>
+    /// <param name="solveSeconds">Maximum Macro completion time in seconds.</param>
+    /// <param name="output">Directory for the Macro, Micro and replay evidence.</param>
+    /// <param name="round">Search round used to identify this attempt.</param>
+    /// <param name="promotionSlots">Maximum number of conflict components promoted for repair.</param>
+    /// <param name="maximumAlternatives">Maximum alternatives per promoted component.</param>
+    /// <param name="maximumConditionalRows">Maximum conditional rows per promoted component.</param>
+    /// <param name="promoteWitnessFailures">Whether to retain original domains for repair of a rejected saved witness.</param>
+    /// <param name="knownTimeCutIds">Known conditional time cut identifiers, if cut projection is enabled.</param>
+    /// <param name="retainedCoreComponents">Previously promoted conflict support, if any.</param>
+    /// <param name="batchResourceFeedback">Whether to batch time-cut and component feedback.</param>
+    /// <param name="preferredAssignments">Optional fixed resource witnesses to validate.</param>
+    /// <param name="allowClosedQuotaRecovery">Whether the verification may try a modified Macro candidate to satisfy quota boundaries.</param>
+    /// <param name="endpointOccupationSeconds">Endpoint track occupation duration in seconds.</param>
+    /// <param name="stationWorkers">Station worker budget, also used for sequential Macro solves.</param>
+    /// <returns>The completion, station and readback verdicts with any projected feedback.</returns>
     internal static Stages45JointProof Verify(TimetablingInstance instance,MasterSolutionSnapshot candidate,
         ServiceWindowPolicy policy,Func<double> remaining,double solveSeconds,string output,int round,
         int promotionSlots=3,int maximumAlternatives=800,int maximumConditionalRows=200000,bool promoteWitnessFailures=false,
         IReadOnlySet<string>? knownTimeCutIds=null,IReadOnlyList<PromotedMicroComponent>? retainedCoreComponents=null,bool batchResourceFeedback=false,IReadOnlyList<VerifiedMicroAssignmentWitness>? preferredAssignments=null,
         bool allowClosedQuotaRecovery=true,
-        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds, int stationWorkers = 1)
     {
         _ = StationEndpointOccupationPolicy.ResolveSavedSeconds(candidate.EndpointOccupationSeconds, endpointOccupationSeconds);
         var clock=System.Diagnostics.Stopwatch.StartNew();
+        int threads = Math.Max(1, stationWorkers);
         if(allowClosedQuotaRecovery && ClosedQuotaCandidateRecovery.HasViolation(instance,candidate) && remaining()>0)
         {
             var recovered=ClosedQuotaCandidateRecovery.TryRecover(instance,candidate,policy,remaining,solveSeconds,
-                new HashSet<string>(StringComparer.Ordinal),Path.Combine(output,$"round_{round:D3}_closed_quota_recovery.log"));
+                new HashSet<string>(StringComparer.Ordinal),Path.Combine(output,$"round_{round:D3}_closed_quota_recovery.log"), threads: threads);
             if(recovered is not null)
             {
                 candidate=recovered;
@@ -38,8 +59,8 @@ internal static class Stages45JointVerifier
             Path.Combine(output,$"round_{round:D3}_complete.log"),(model,canonical)=>
             {
                 var request=new MicroFeasibilitySlaveRequest(RemainingSeconds:remaining,FixedAssignments:preferredAssignments, TrackOrders:candidate.TrackOrders);
-                var slave=CheckerMicroValidationFactory.CreateSlave(endpointOccupationSeconds).Solve(model,request);
-                var independent=CheckerMicroValidationFactory.CreateChecker(endpointOccupationSeconds).Validate(model,request);
+                var slave=CheckerMicroValidationFactory.CreateSlave(endpointOccupationSeconds).Solve(model,request,stationWorkers);
+                var independent=CheckerMicroValidationFactory.CreateChecker(endpointOccupationSeconds).Validate(model,request,stationWorkers);
                 if(knownTimeCutIds is not null)
                 {
                     string source=SnapshotFingerprint.Calculate(canonical);
@@ -66,7 +87,8 @@ internal static class Stages45JointVerifier
                 }
                 foreach(var station in slave.StationResults.Where(s=>s.AssignmentResult.Status==MicroSolveStatus.ProvenInfeasible)
                     .OrderBy(s=>batchResourceFeedback?DirectedFeedbackPriority.LastPromotion(s.StationName,retainedCoreComponents):0)
-                    .ThenByDescending(s=>knownTimeCutIds is null?0:s.Conflicts.Count))
+                    .ThenByDescending(s=>s.Conflicts.Count)
+                    .ThenBy(s=>s.StationName,StringComparer.Ordinal))
                 {
                     if(remaining()<=0 || deferPromotion || repairs.Count>=promotionSlots) break;
                     var buildClock=System.Diagnostics.Stopwatch.StartNew();
@@ -132,7 +154,7 @@ internal static class Stages45JointVerifier
                     joint=canonical with { VerifiedMicroAssignments=assignments,SolutionRole=TimetableSolutionRole.BestJointFeasibleSolution,
                         ServiceObjective=ServiceBusinessObjectiveEvaluator.Calculate(instance,canonical,policy),BoundReport=null,
                         EndpointOccupationSeconds=endpointOccupationSeconds };
-            });
+            }, threads: threads);
         Stages45Runner.Write(output,$"round_{round:D3}_complete.json",macro with { Snapshot=null });
         Stages45Runner.Write(output,$"round_{round:D3}_micro.json",evidence);
         if (macro.Snapshot is null)
@@ -147,7 +169,7 @@ internal static class Stages45JointVerifier
         if(remaining()<=0) return Result(true,false,"UnknownBeforeReadback",macro.Snapshot,null, StrictCandidateAuditOutcome.BudgetExpired);
         try
         {
-            var readback=SavedJointSnapshotVerifier.Run(instance,path,Path.Combine(output,$"readback_{round:D3}"),.05,endpointOccupationSeconds,remaining,policy);
+            var readback=SavedJointSnapshotVerifier.Run(instance,path,Path.Combine(output,$"readback_{round:D3}"),.05,endpointOccupationSeconds,remaining,policy,stationWorkers);
             var loaded=MasterSolutionSnapshotStore.Load(path,instance.Meta.InstanceName,instance.Trains.Select(t=>t.TrainIndex).ToHashSet());
             var expected=ServiceBusinessObjectiveEvaluator.Calculate(instance,joint,policy);
             bool sameObjective=loaded.ServiceObjective==expected && ServiceBusinessObjectiveEvaluator.Calculate(instance,loaded,policy)==expected;

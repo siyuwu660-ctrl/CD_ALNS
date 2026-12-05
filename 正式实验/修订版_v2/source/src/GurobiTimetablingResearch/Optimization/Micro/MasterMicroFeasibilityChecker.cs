@@ -26,10 +26,15 @@ public sealed class MasterMicroFeasibilityChecker
 
     public MicroFeasibilityReport Validate(BasicMilpModel model)=>Validate(model,null);
 
-    public MicroFeasibilityReport Validate(BasicMilpModel model,MicroFeasibilitySlaveRequest? request)
+    /// <summary>Checks the fixed incumbent and aggregates station diagnostics for the Checker.</summary>
+    /// <param name="model">Incumbent carrier used to extract the fixed candidate on the calling thread.</param>
+    /// <param name="request">Optional station partition, saved assignments and deadline.</param>
+    /// <param name="stationWorkers">Maximum simultaneous single-threaded station searches.</param>
+    /// <returns>The Checker report with station summaries in ordinal station order.</returns>
+    public MicroFeasibilityReport Validate(BasicMilpModel model, MicroFeasibilitySlaveRequest? request, int stationWorkers = 1)
     {
         StationLevelMicroFeasibilitySlave slave = new(_endpointOccupationSeconds);
-        StationLevelMicroFeasibilitySlaveResult slaveResult = slave.Solve(model,request);
+        StationLevelMicroFeasibilitySlaveResult slaveResult = slave.Solve(model, request, stationWorkers);
         IReadOnlyList<MicroStationSummary> stationSummaries = BuildStationSummaries(
             slaveResult.StationResults,
             _endpointOccupationSeconds);
@@ -294,6 +299,10 @@ public sealed class MasterMicroFeasibilityChecker
         return false;
     }
 
+    /// <summary>Builds deterministic station summaries with normalized endpoint occupation diagnostics.</summary>
+    /// <param name="stationResults">Completed fixed-clock station checks.</param>
+    /// <param name="endpointOccupationSeconds">Endpoint occupation duration in seconds.</param>
+    /// <returns>Summaries sorted by ordinal station name.</returns>
     internal static IReadOnlyList<MicroStationSummary> BuildStationSummaries(
         IReadOnlyList<StationLevelMicroSubproblemResult> stationResults,
         int endpointOccupationSeconds)
@@ -320,8 +329,7 @@ public sealed class MasterMicroFeasibilityChecker
                     endpointArtifacts.ArtifactPairCount,
                     endpointArtifacts.Evidence);
             })
-            .OrderByDescending(item => item.ConflictCount)
-            .ThenBy(item => item.StationName, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(item => item.StationName, StringComparer.Ordinal)
             .ToList();
     }
 

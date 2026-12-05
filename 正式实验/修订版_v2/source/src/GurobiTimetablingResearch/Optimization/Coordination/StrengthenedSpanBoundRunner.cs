@@ -17,12 +17,12 @@ internal static class StrengthenedSpanBoundRunner
             int at=arg.IndexOf('=');
             if(at<1 || !values.TryAdd(arg[..at],arg[(at+1)..]))throw new ArgumentException("Malformed/duplicate argument");
         }
-        string[] allowed=["--dataset","--bound-output","--bound-total","--bound-threads","--bound-memory-gb","--endpoint-occupation-seconds","--workers"];
+        string[] allowed=["--dataset","--bound-output","--bound-total","--bound-threads","--threads","--bound-memory-gb","--endpoint-occupation-seconds","--workers"];
         if(values.Keys.Except(allowed).Any())throw new ArgumentException("No local fixing, incumbent or positive-gap stopping options accepted");
         string Need(string k)=>values.GetValueOrDefault(k)??throw new ArgumentException("Missing "+k);
         double Number(string k,double d)=>values.TryGetValue(k,out var s)?double.Parse(s,CultureInfo.InvariantCulture):d;
         double budget=Number("--bound-total",43200),memory=Number("--bound-memory-gb",6);
-        int threads=checked((int)Number("--bound-threads",2));
+        int threads=SolverThreadOptions.Parse(args,"--bound-threads=");
         int workers=RuntimeProvenance.ParseWorkers(args);
         int endpointSeconds=CheckerEndpointOccupationArgumentParser.Parse(args,"--endpoint-occupation-seconds=");
         if(!double.IsFinite(budget)||budget<=0||!double.IsFinite(memory)||memory<=0||threads<1)throw new ArgumentException("Invalid resource budget");

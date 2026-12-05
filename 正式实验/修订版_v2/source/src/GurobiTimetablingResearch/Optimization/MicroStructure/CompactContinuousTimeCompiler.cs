@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using Gurobi;
+using GurobiTimetablingResearch.Domain;
 
 namespace GurobiTimetablingResearch.Optimization;
 
@@ -527,9 +528,17 @@ internal sealed class CompactContinuousTimeModel : IDisposable
             new Dictionary<string, GRBVar>(), [], [], audit, reason, proof);
     }
 
-    internal CompactContinuousSolveResult Solve(double timeLimitSeconds, string? logFile = null)
+    /// <summary>Solve the compact fixed-discrete LP or return its construction-time infeasibility evidence.</summary>
+    /// <param name="timeLimitSeconds">Native optimization limit in seconds.</param>
+    /// <param name="logFile">Optional native optimizer log path.</param>
+    /// <param name="threads">Maximum native solver threads from one through 64.</param>
+    /// <returns>Native solution values or the available infeasibility evidence.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The time or thread limit is outside its supported range.</exception>
+    /// <exception cref="ObjectDisposedException">The compact LP has been disposed.</exception>
+    internal CompactContinuousSolveResult Solve(double timeLimitSeconds, string? logFile = null, int threads = SolverThreadOptions.Default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        SolverThreadOptions.Validate(threads);
         if (timeLimitSeconds <= 0) throw new ArgumentOutOfRangeException(nameof(timeLimitSeconds));
         if (_compileInfeasibility is not null)
         {
@@ -591,7 +600,7 @@ internal sealed class CompactContinuousTimeModel : IDisposable
         _model.Set(GRB.IntParam.DualReductions, 0);
         _model.Set(GRB.IntParam.InfUnbdInfo, 1);
         _model.Set(GRB.IntParam.Seed, 0);
-        _model.Set(GRB.IntParam.Threads, 0);
+        _model.Set(GRB.IntParam.Threads, threads);
         Stopwatch clock = Stopwatch.StartNew();
         _model.Optimize();
         clock.Stop();

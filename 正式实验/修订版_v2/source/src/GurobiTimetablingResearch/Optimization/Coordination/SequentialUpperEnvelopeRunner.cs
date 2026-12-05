@@ -14,7 +14,7 @@ internal sealed record SequentialUpperEnvelopeOptions(string OutputDirectory, do
 internal sealed record SequentialRound(int Round, bool IsFeasible, int ConflictingStationCount,
     double ConflictViolationSeconds, int UnknownStationCount, int MissingDomainVisits, double Seconds,
     string? StrictVerificationStatus, string? RepairStatus, int? RepairIntegerVariables, int? SoftRows,
-    int? IncompatibleTrackPairs, double? MinimumSlackSeconds);
+    int? IncompatibleTrackPairs, double? MinimumSlackSeconds, IReadOnlyList<SequentialRepairStage>? RepairObjectiveStages);
 
 internal sealed record SequentialUpperEnvelopeResult(string Scope, string Status, bool JointFeasible, double Seconds,
     int MacroNativeStatus, int MacroSectionConflictCount, int MacroStationEventConflictCount, int ConflictingStationCount,
@@ -28,9 +28,26 @@ internal static class SequentialUpperEnvelopeRunner
 
     /// <summary>Runs the baseline from a normalized dataset and writes its run evidence.</summary>
     /// <param name="args">Dataset, output, solve budgets, thread settings and endpoint options.</param>
-    /// <returns>Zero for a completed joint or restricted micro-infeasible result, or two for an unresolved run.</returns>
-    /// <exception cref="ArgumentException">A required argument is missing or a setting is invalid.</exception>
+    /// <returns>Zero for a strictly accepted joint result, two for a completed run without one, or one on execution error.</returns>
     internal static int Run(string[] args)
+    {
+        try
+        {
+            var result = RunWithArguments(args);
+            Console.WriteLine(JsonSerializer.Serialize(result));
+            return result.JointFeasible ? 0 : 2;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+    }
+
+    /// <summary>Decodes the standalone CLI and starts the sequential baseline.</summary>
+    /// <param name="args">Explicit command-line arguments.</param>
+    /// <returns>The baseline result.</returns>
+    private static SequentialUpperEnvelopeResult RunWithArguments(string[] args)
     {
         string? Value(string key) => args.SingleOrDefault(arg => arg.StartsWith(key, StringComparison.Ordinal))?[key.Length..];
         string Need(string key) => Value(key) ?? throw new ArgumentException("Missing " + key);
@@ -43,11 +60,9 @@ internal static class SequentialUpperEnvelopeRunner
         double total = Number("--sequential-total=", 43200);
         var options = new SequentialUpperEnvelopeOptions(Need("--sequential-output="), total,
             Number("--sequential-macro=", Math.Min(3600, total * .75)), Integer("--repair-rounds-cap=", 3),
-            Integer("--seed=", 0), Integer("--threads=", 4), RuntimeProvenance.ParseWorkers(args),
+            Integer("--seed=", 0), SolverThreadOptions.Parse(args), RuntimeProvenance.ParseWorkers(args),
             CheckerEndpointOccupationArgumentParser.Parse(args));
-        var result = Solve(instance, options);
-        Console.WriteLine(JsonSerializer.Serialize(result));
-        return result.Status is "JointFeasible" or "MicroInfeasible" or "MacroInfeasible" ? 0 : 2;
+        return Solve(instance, options);
     }
 
     /// <summary>Solves the two-stage baseline and publishes only strictly verified joint evidence.</summary>
@@ -61,7 +76,7 @@ internal static class SequentialUpperEnvelopeRunner
         if (!double.IsFinite(options.TotalSeconds) || !double.IsFinite(options.MacroSeconds) ||
             options.TotalSeconds <= 0 || options.MacroSeconds <= 0 || options.MacroSeconds >= options.TotalSeconds ||
             options.RepairRoundsCap is < 0 or > 3 || options.Seed is < 0 or > 2_000_000_000 ||
-            options.Threads < 1 || options.Workers < 1)
+            options.Threads is < 1 or > SolverThreadOptions.Maximum || options.Workers < 1)
             throw new ArgumentException("Invalid sequential upper-envelope options.", nameof(options));
 
         _ = StationEndpointOccupationPolicy.ResolveSavedSeconds(options.EndpointOccupationSeconds);
@@ -82,9 +97,11 @@ internal static class SequentialUpperEnvelopeRunner
             instance.Meta,
             policy,
             stage1 = new { sectionConflictGraph = "CompleteMacro", envelope = "MaximumRecordedDirectedHeadway",
-                stationEventEdges = 0, endpointOccupationApplies = false },
+                stationEventEdges = 0, endpointOccupationApplies = false,
+                objectiveOrder = new[] { "GlobalSpan", "ServicePenalty", "RunningSupplement" } },
             stage2 = new { envelope = "OriginalLowerEnvelope", macroBranch = "FixedInitialIntegerDecisions",
-                endpointOccupationApplies = true, objectiveOrder = new[] { "TotalStationSlack", "GlobalSpan" } },
+                endpointOccupationApplies = true, objectiveOrder = new[] { "TotalStationSlack", "GlobalSpan" },
+                zeroSlackObjectiveOrder = new[] { "TotalStationSlack", "GlobalSpan", "ServicePenalty", "RunningSupplement" } },
             endpointOccupationSeconds = options.EndpointOccupationSeconds,
             runtimeProvenance = RuntimeProvenance.Capture(options.Workers, options.Threads)
         });
@@ -96,11 +113,20 @@ internal static class SequentialUpperEnvelopeRunner
             GRBModel native = macro.Model;
             sectionConflicts = macro.SectionConflictCandidates.Count;
             stationConflicts = macro.StationEventConflictCandidates.Count;
+            ResourceSpanObjectivePolicy.ApplyLocalPriorities(native, qualityPhase: true);
+            native.Update();
+            var nativeObjectives = Enumerable.Range(0, native.NumObj).Select(index =>
+            {
+                native.Set(GRB.IntParam.ObjNumber, index);
+                return new { name = native.ObjNName, priority = native.ObjNPriority };
+            }).OrderByDescending(objective => objective.priority).ToArray();
+            native.Set(GRB.IntParam.ObjNumber, 0);
             Stages45Runner.Write(output, "stage1_model.json", new
             {
                 sectionConflictCount = sectionConflicts,
                 stationEventConflictCount = stationConflicts,
                 status = "Built",
+                nativeObjectives,
                 native.NumConstrs,
                 native.NumIntVars
             });
@@ -109,6 +135,9 @@ internal static class SequentialUpperEnvelopeRunner
             LowMemoryMipPolicy.Apply(native, options.Threads);
             ResourceLocalSolver.ConfigureNumerics(native);
             native.Set(GRB.IntParam.MIPFocus, 1);
+            // A nonzero native MIP gap also permits deterioration between multiobjective passes.
+            native.Set(GRB.DoubleParam.MIPGap, 0);
+            native.Set(GRB.DoubleParam.MIPGapAbs, 0);
             native.Set(GRB.IntParam.Seed, options.Seed);
             native.Set(GRB.IntParam.LogToConsole, 0);
             native.Set(GRB.StringParam.LogFile, Path.Combine(output, "stage1_macro.log"));
@@ -134,7 +163,7 @@ internal static class SequentialUpperEnvelopeRunner
         {
             if (Remaining() <= 0) return Finish("UnknownStationBudget");
             var profile = ResourceConflictProfiler.Evaluate(instance, candidate, Remaining,
-                endpointOccupationSeconds: options.EndpointOccupationSeconds);
+                endpointOccupationSeconds: options.EndpointOccupationSeconds, stationWorkers: options.Threads);
             var conflictingStations = profile.Stations.Values
                 .Where(station => station.Status == MicroSolveStatus.ProvenInfeasible)
                 .Select(station => station.StationName).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -148,14 +177,14 @@ internal static class SequentialUpperEnvelopeRunner
             {
                 proof = Stages45JointVerifier.Verify(instance, candidate, policy, Remaining, Math.Min(120, Remaining()),
                     output, round, promotionSlots: 0, allowClosedQuotaRecovery: false,
-                    endpointOccupationSeconds: options.EndpointOccupationSeconds);
+                    endpointOccupationSeconds: options.EndpointOccupationSeconds, stationWorkers: options.Threads);
             }
 
             bool isJoint = proof is { JointFeasible: true, Canonical: not null, Readback.Passed: true };
             var evidence = new SequentialRound(round, isJoint, conflictingStations.Count, violationSeconds,
                 profile.UnknownStations, missingVisits, roundClock.Elapsed.TotalSeconds, proof?.Status,
                 repair?.Status, repair?.IntegerVariables, repair?.SoftRows, repair?.IncompatibleTrackPairs,
-                repair?.MinimumSlackSeconds);
+                repair?.MinimumSlackSeconds, repair?.ObjectiveStages);
             rounds.Add(evidence);
             Stages45Runner.Write(output, $"round_{round:D3}.json", new
             {

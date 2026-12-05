@@ -12,9 +12,18 @@ internal sealed record SeedSkeletonResult(bool IsQuotaFeasible,string Status,str
 
 internal static class QuotaStopSkeletonSolver
 {
+    /// <summary>Construct and verify a quota-feasible stop pattern before macro timetable generation.</summary>
+    /// <param name="instance">Timetable stop domains and quota rules.</param>
+    /// <param name="seed">Native random seed.</param>
+    /// <param name="seconds">Budget in seconds for construction and optimization.</param>
+    /// <param name="strengthening">Optional valid linear stop cuts.</param>
+    /// <param name="threads">Maximum native solver threads from one through 64.</param>
+    /// <returns>The verified skeleton and diagnostics, or a status explaining failure.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The budget or thread count is invalid.</exception>
     internal static SeedSkeletonResult Solve(TimetablingInstance instance,int seed,double seconds,
-        IReadOnlyList<StopLinearCut>? strengthening=null)
+        IReadOnlyList<StopLinearCut>? strengthening=null,int threads=SolverThreadOptions.Default)
     {
+        SolverThreadOptions.Validate(threads);
         if(!double.IsFinite(seconds) || seconds<=0) throw new ArgumentOutOfRangeException(nameof(seconds));
         Stopwatch clock=Stopwatch.StartNew();List<string> audit=[];
         var domains=StructuralStopDomains.Build(instance);
@@ -57,7 +66,7 @@ internal static class QuotaStopSkeletonSolver
             AddRange(counted.Values,row.Rule.MinStops,row.Rule.MaxStops,$"station_{row.Index}");checks.Add((row.Rule,row.Stops,counted));
         }
         foreach(var cut in strengthening??[]) cut.Apply(model,vars);
-        model.Set(GRB.IntParam.Method,1);model.Set(GRB.IntParam.Threads,4);model.Set(GRB.IntParam.Seed,seed);
+        model.Set(GRB.IntParam.Method,1);model.Set(GRB.IntParam.Threads,threads);model.Set(GRB.IntParam.Seed,seed);
         model.Set(GRB.DoubleParam.TimeLimit,Math.Max(0.001,seconds-clock.Elapsed.TotalSeconds));model.Optimize();
         string method=network?"CertifiedNetworkLP":"BinaryQuotaMILP";
         if(model.SolCount==0) return Result(false,model.Status==GRB.Status.INFEASIBLE?"ProvenQuotaInfeasible":"UnknownQuotaBudget",method,new Dictionary<string,int>());

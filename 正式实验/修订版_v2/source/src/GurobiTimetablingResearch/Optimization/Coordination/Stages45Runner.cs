@@ -11,7 +11,7 @@ namespace GurobiTimetablingResearch.Optimization;
 public sealed record Stages45Options(string OutputDirectory,double TotalSeconds=900,double IterationSeconds=45,
     double ValidationReserveSeconds=120,int Radius=4,int SeedCount=3,bool EnableStage4=true,bool EnableStage5=true,
     bool StopAtFirstJoint=true,int BatchSize=50,int MaxPromotedStations=3,int MaxPromotedAlternatives=800,int MaxPromotedConditionalRows=200000,
-    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds);
+    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds,int Threads=SolverThreadOptions.Default);
 public sealed record Stages45Round(int Round,int SeedIndex,string Phase,int TrainCount,int ActiveTrains,int WidthSeconds,
     int Relations,int AddedEdges,double BuildSeconds,double SolveSeconds,double? FirstIncumbentSeconds,int? MacroViolations,
     string Status,PartialDiscreteCompileAudit? Compact,double JointCheckSeconds=0);
@@ -33,7 +33,7 @@ public static class Stages45Runner
         var options=new Stages45Options(output,Number("--stages-total-seconds=",900),Number("--stages-iteration-seconds=",45),
             Number("--stages-validation-reserve=",120),checked((int)Number("--stages-radius=",4)),checked((int)Number("--stages-seeds=",3)),
             !args.Contains("--stages-disable-4"),!args.Contains("--stages-disable-5"),!args.Contains("--stages-improve"),
-            EndpointOccupationSeconds:CheckerEndpointOccupationArgumentParser.Parse(args));
+            EndpointOccupationSeconds:CheckerEndpointOccupationArgumentParser.Parse(args), Threads:SolverThreadOptions.Parse(args));
         var result=Solve(new NormalizedDatasetLoader().Load(data),options);
         Console.WriteLine($"Stages 4-5: {result.Status}; full_macro={result.CompleteMacroFeasible}; joint={result.JointFeasible}; seconds={result.TotalSeconds:F3}");
         return result.Status=="Error"?2:0;
@@ -50,12 +50,14 @@ public static class Stages45Runner
             options.Radius<0 || options.SeedCount<1 || options.BatchSize<1 || options.MaxPromotedStations<0 ||
             options.MaxPromotedAlternatives<1 || options.MaxPromotedConditionalRows<1) throw new ArgumentOutOfRangeException(nameof(options));
         StationEndpointOccupationPolicy.ResolveSavedSeconds(null,options.EndpointOccupationSeconds);
+        SolverThreadOptions.Validate(options.Threads);
         string output=Path.GetFullPath(options.OutputDirectory);if(Directory.Exists(output)) throw new IOException("Refusing to overwrite experiment directory.");
         Directory.CreateDirectory(output);Stopwatch wall=Stopwatch.StartNew();double Remaining()=>options.TotalSeconds-wall.Elapsed.TotalSeconds;
         double SearchRemaining()=>Remaining()-options.ValidationReserveSeconds;
         var policy=ServiceWindowPolicy.Create(instance,new ServiceWindowOptions(true));
         Write(output,"configuration.json",new { options,instance.Meta,policy,policy.Identity,scope="RestrictedSearch",globalLowerBound=(double?)null,
             endpointOccupationSeconds=options.EndpointOccupationSeconds,
+            runtimeProvenance=RuntimeProvenance.Capture(threads:options.Threads),
             warning="Reference order is only a retractable search fixation. Skeletons and provisional candidates are not joint upper bounds." });
         List<Stages45Round> rounds=[];List<SeedSkeletonResult> seeds=[];
         Dictionary<string,SectionConflictEdgeRequest> edges=[];Dictionary<string,int> recurrence=[];
@@ -71,7 +73,7 @@ public static class Stages45Runner
             for(int k=0;k<options.SeedCount && SearchRemaining()>0;k++)
             {
                 SeedSkeletonResult seed;
-                if(options.EnableStage4) seed=QuotaStopSkeletonSolver.Solve(instance,k,Math.Min(20,Math.Max(.01,SearchRemaining())),strengthening);
+                if(options.EnableStage4) seed=QuotaStopSkeletonSolver.Solve(instance,k,Math.Min(20,Math.Max(.01,SearchRemaining())),strengthening,threads:options.Threads);
                 else
                 {
                     var domains=StructuralStopDomains.Build(instance);
@@ -107,7 +109,7 @@ public static class Stages45Runner
                     using PartialDiscreteModelCompiler compact=new(model.Model);compileAudit=compact.Audit;build.Stop();
                     if(SearchRemaining()<=0) { status="UnknownBudgetDuringBuild";break; }
                     compact.Model.Set(GRB.DoubleParam.TimeLimit,Math.Min(options.IterationSeconds,Math.Max(.001,SearchRemaining())));
-                    compact.Model.Set(GRB.IntParam.Threads,4);compact.Model.Set(GRB.IntParam.Seed,seedIndex);compact.Model.Set(GRB.IntParam.MIPFocus,1);
+                    compact.Model.Set(GRB.IntParam.Threads,options.Threads);compact.Model.Set(GRB.IntParam.Seed,seedIndex);compact.Model.Set(GRB.IntParam.MIPFocus,1);
                     compact.Model.Set(GRB.IntParam.OutputFlag,1);compact.Model.Set(GRB.IntParam.LogToConsole,0);
                     compact.Model.Set(GRB.StringParam.LogFile,Path.Combine(output,$"round_{round:D3}.log"));
                     var callback=Stages45SolvePolicy.ConfigureCallback(compact.Model,options.StopAtFirstJoint,best is not null);
@@ -151,7 +153,7 @@ public static class Stages45Runner
                             {
                                 var proof=Stages45JointVerifier.Verify(instance,working,policy,Remaining,options.IterationSeconds,output,round,
                                     Math.Max(0,options.MaxPromotedStations-microRepairs.Count),options.MaxPromotedAlternatives,options.MaxPromotedConditionalRows,
-                                    endpointOccupationSeconds:options.EndpointOccupationSeconds);jointSeconds=proof.Seconds;
+                                    endpointOccupationSeconds:options.EndpointOccupationSeconds,stationWorkers:options.Threads);jointSeconds=proof.Seconds;
                                 completeMacro|=proof.CompleteMacro;status=proof.Status;conflictTrains=proof.ConflictTrains.ToHashSet();
                                 foreach(var component in proof.MicroRepairs) if(microRepairs.Count<options.MaxPromotedStations)
                                     microRepairs.TryAdd(component.ComponentId,component);

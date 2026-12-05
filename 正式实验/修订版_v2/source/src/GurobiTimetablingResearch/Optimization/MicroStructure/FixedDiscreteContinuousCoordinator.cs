@@ -209,7 +209,18 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
     private readonly string _modelConfigurationIdentity;
     private readonly CompleteMacroDiscreteState _discreteState;
     private readonly CompactContinuousTimeModel _compact;
+    private readonly int _threads;
 
+    /// <summary>Store the validated fixed structure and its native models for sequential LP solves.</summary>
+    /// <param name="model">Owned source model with continuous variables and fixed discrete decisions.</param>
+    /// <param name="audit">Dimensions and fixed-variable accounting for the constructed models.</param>
+    /// <param name="reference">Exact physical source timetable.</param>
+    /// <param name="patterns">Station certificates bound to the source model.</param>
+    /// <param name="discreteState">Fixed macro and auxiliary decisions.</param>
+    /// <param name="compact">Owned compact continuous version of the same structure.</param>
+    /// <param name="coordinationModelId">Identity used to bind recourse evidence to this coordinator.</param>
+    /// <param name="modelConfigurationIdentity">Identity of the source formulation and fixed state.</param>
+    /// <param name="threads">Validated native solver thread limit for each sequential LP.</param>
     private FixedDiscreteContinuousCoordinator(
         BasicMilpModel model,
         FixedDiscreteCoordinatorAudit audit,
@@ -218,7 +229,8 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
         CompleteMacroDiscreteState discreteState,
         CompactContinuousTimeModel compact,
         string coordinationModelId,
-        string modelConfigurationIdentity)
+        string modelConfigurationIdentity,
+        int threads)
     {
         _model = model;
         _audit = audit;
@@ -226,6 +238,7 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
         _patterns = patterns;
         _discreteState = discreteState;
         _compact = compact;
+        _threads = threads;
         _coordinationModelId = coordinationModelId;
         _modelConfigurationIdentity = modelConfigurationIdentity;
     }
@@ -235,6 +248,25 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
     internal string DiscreteBranchKey => string.Join(";",_discreteState.AllAuxiliaryBinaryValues
         .OrderBy(p=>p.Key,StringComparer.Ordinal).Select(p=>p.Key+"="+p.Value));
 
+    /// <summary>Build and bind the exact fixed-discrete source and compact LP models.</summary>
+    /// <param name="instance">Timetable and station resource rules.</param>
+    /// <param name="snapshot">Macro branch and reference timetable in seconds.</param>
+    /// <param name="patterns">Optional fixed station certificates to bind.</param>
+    /// <param name="stationEventEdges">Optional station-event precedence edges.</param>
+    /// <param name="runningTimeSupplementRatio">Allowed running-time supplement fraction.</param>
+    /// <param name="endpointOccupationSeconds">Origin and destination occupation duration in seconds.</param>
+    /// <param name="coordinationModelId">Optional explicit identity for this coordinator.</param>
+    /// <param name="feasibilityOnly">Whether to clear business objectives for feasibility checks.</param>
+    /// <param name="discreteState">Explicit fixed macro state, or null to derive it from the snapshot.</param>
+    /// <param name="precedenceTrustRegion">Optional restrictions on the modeled precedence decisions.</param>
+    /// <param name="serviceWindows">Optional business service-window policy.</param>
+    /// <param name="spanFirstRetiming">Whether to retain the original objectives for sequential retiming.</param>
+    /// <param name="remaining">Optional remaining construction budget in seconds.</param>
+    /// <param name="threads">Maximum native solver threads for each sequential LP, from one through 64.</param>
+    /// <returns>The constructed coordinator, owned by the caller.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The thread limit or endpoint occupation is invalid.</exception>
+    /// <exception cref="InvalidDataException">The snapshot and certificates do not define a valid fixed structure.</exception>
+    /// <exception cref="TimeoutException">The construction deadline expires.</exception>
     internal static FixedDiscreteContinuousCoordinator Build(
         TimetablingInstance instance,
         MasterSolutionSnapshot snapshot,
@@ -248,8 +280,10 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
         PrecedenceTrustRegion? precedenceTrustRegion = null,
         ServiceWindowPolicy? serviceWindows = null,
         bool spanFirstRetiming = false,
-        Func<double>? remaining = null)
+        Func<double>? remaining = null,
+        int threads = SolverThreadOptions.Default)
     {
+        SolverThreadOptions.Validate(threads);
         ArgumentNullException.ThrowIfNull(instance);
         ArgumentNullException.ThrowIfNull(snapshot);
         StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds,endpointOccupationSeconds);
@@ -276,6 +310,7 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
         CompactContinuousTimeModel? compact=null;
         try
         {
+            model.Model.Set(GRB.IntParam.Threads, threads);
             CheckBudget();
             CompleteMacroDiscreteState activeState = discreteState ??
                 CreateSourceClassifiedState(model, snapshot);
@@ -435,7 +470,7 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
                 $"feasibility_only={feasibilityOnly}",
                 "neighbor_radius=full");
             return new(model, audit, snapshot, activePatterns.ToArray(), activeState, compact,
-                resolvedModelId, configurationIdentity);
+                resolvedModelId, configurationIdentity, threads);
         }
         catch
         {
@@ -460,11 +495,10 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
         }
         _model.Model.Set(GRB.DoubleParam.TimeLimit, timeLimitSeconds);
         _model.Model.Set(GRB.IntParam.Seed, 0);
-        _model.Model.Set(GRB.IntParam.Threads, 0);
         _model.Model.Set(GRB.IntParam.DualReductions, 0);
         _model.Model.Set(GRB.IntParam.InfUnbdInfo, 1);
         Stopwatch clock = Stopwatch.StartNew();
-        CompactContinuousSolveResult compact = _compact.Solve(timeLimitSeconds, logFile);
+        CompactContinuousSolveResult compact = _compact.Solve(timeLimitSeconds, logFile, threads:_threads);
         int status = compact.StatusCode;
         bool hasSolution = false;
         MasterSolutionSnapshot? solution = null;
@@ -786,7 +820,6 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
         }
         _model.Model.Set(GRB.DoubleParam.TimeLimit, timeLimitSeconds);
         _model.Model.Set(GRB.IntParam.Seed, 0);
-        _model.Model.Set(GRB.IntParam.Threads, 0);
         _model.Model.Set(GRB.IntParam.DualReductions, 0);
         _model.Model.Set(GRB.IntParam.InfUnbdInfo, 1);
         Stopwatch clock = Stopwatch.StartNew();

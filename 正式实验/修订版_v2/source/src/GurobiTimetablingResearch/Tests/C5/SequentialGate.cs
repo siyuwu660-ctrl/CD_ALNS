@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Gurobi;
 using GurobiTimetablingResearch.Domain;
 using GurobiTimetablingResearch.IO;
@@ -35,7 +36,8 @@ internal static class SequentialGate
         }
 
         string conflictRun = Path.Combine(output, "conflict");
-        RunBaseline(fixture, conflictRun, 25, 10, 300);
+        int conflictExit = RunBaseline(fixture, conflictRun, 25, 10, 300);
+        Require(conflictExit == 2, "A finished run without a strict joint candidate must exit 2.");
         using (var report = ReadSummary(conflictRun))
         {
             JsonElement result = report.RootElement;
@@ -65,7 +67,7 @@ internal static class SequentialGate
         }
 
         string clearRun = Path.Combine(output, "same-input-zero-endpoint");
-        RunBaseline(fixture, clearRun, 25, 10, 0);
+        Require(RunBaseline(fixture, clearRun, 25, 10, 0) == 0, "The strict round-zero solution must exit 0.");
         using (var report = ReadSummary(clearRun))
         {
             JsonElement result = report.RootElement;
@@ -78,7 +80,7 @@ internal static class SequentialGate
         string recoverable = Path.Combine(output, "recoverable-input");
         CreateFixture(smallDataset, recoverable, latestSecondDeparture: 1300);
         string recoverableRun = Path.Combine(output, "recoverable");
-        RunBaseline(recoverable, recoverableRun, 25, 10, 300);
+        Require(RunBaseline(recoverable, recoverableRun, 25, 10, 300) == 0, "The strictly recovered solution must exit 0.");
         using (var report = ReadSummary(recoverableRun))
         {
             JsonElement result = report.RootElement;
@@ -89,6 +91,11 @@ internal static class SequentialGate
                 rounds[1].GetProperty("minimumSlackSeconds").GetDouble() == 0 &&
                 rounds[1].GetProperty("repairIntegerVariables").GetInt32() == 0,
                 "The soft LP must move the trailing origin to produce zero slack and a strictly accepted round 1.");
+            var repairStages = rounds[1].GetProperty("repairObjectiveStages").EnumerateArray().ToArray();
+            Require(repairStages.Select(stage => stage.GetProperty("name").GetString()).SequenceEqual(
+                    new[] { "total_slack", "global_span", "service_window_penalty", "running_time_supplement" }) &&
+                repairStages.All(stage => stage.GetProperty("status").GetString() == "Optimal"),
+                "Zero-slack repair must achieve all scalar lexicographic stages.");
             string path = result.GetProperty("jointSnapshotPath").GetString()!;
             var ids = instance.Trains.Select(train => train.TrainIndex).ToHashSet();
             string caseName = new NormalizedDatasetLoader().Load(recoverable).Meta.InstanceName;
@@ -102,12 +109,27 @@ internal static class SequentialGate
         }
 
         string smallRun = Path.Combine(output, "small");
-        RunBaseline(smallDataset, smallRun, 90, 35, 0);
+        int smallExit = RunBaseline(smallDataset, smallRun, 120, 65, 0);
+        var nativeObjectiveOrder = Regex.Matches(File.ReadAllText(Path.Combine(smallRun, "stage1_macro.log")),
+                @"optimize objective \d+ \(([^)]+)\)", RegexOptions.IgnoreCase)
+            .Select(match => match.Groups[1].Value).ToArray();
+        string[] objectives = ["global_span", "service_window_penalty", "running_time_supplement"];
+        using (var metadata = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(smallRun, "stage1_model.json"))))
+        {
+            var nativePriorities = metadata.RootElement.GetProperty("nativeObjectives").EnumerateArray().ToArray();
+            Require(nativePriorities.Select(item => item.GetProperty("name").GetString()).SequenceEqual(objectives) &&
+                nativePriorities.Select(item => item.GetProperty("priority").GetInt32()).SequenceEqual(new[] { 5, 4, 3 }),
+                "Stage-one native priorities must be span, penalty, supplement.");
+        }
+        // Gurobi 10 truncates names to eighteen characters in this particular log line.
+        Require(nativeObjectiveOrder.SequenceEqual(objectives.Select(name => name[..Math.Min(name.Length, 18)])),
+            "The native optimization log must report the same three objective passes in priority order.");
         using (var report = ReadSummary(smallRun))
         {
             JsonElement result = report.RootElement;
             string? status = result.GetProperty("status").GetString();
             var rounds = result.GetProperty("rounds").EnumerateArray().ToArray();
+            Require(smallExit == (status == "JointFeasible" ? 0 : 2), "Small standalone exit code must agree with strict acceptance.");
             Require(status is "JointFeasible" or "MicroInfeasible" && rounds.Length is >= 1 and <= 4 &&
                 result.GetProperty("macroStationEventConflictCount").GetInt32() == 0 &&
                 rounds.Select(round => round.GetProperty("round").GetInt32()).SequenceEqual(Enumerable.Range(0, rounds.Length)) &&
@@ -120,7 +142,9 @@ internal static class SequentialGate
                     "A scoped micro-infeasible result must retain measured conflicts at k = 3.");
         }
 
-        Console.WriteLine("PASS C5 sequential upper-envelope and soft continuous repair.");
+        Require(SequentialUpperEnvelopeRunner.Run(["--sequential-upper-envelope"]) == 1,
+            "Standalone sequential input errors must exit 1.");
+        Console.WriteLine("PASS C5 sequential upper-envelope, objective order, continuous repair and exit codes.");
     }
 
     /// <summary>Solves a synthetic stage-one macro model to optimality.</summary>
@@ -143,12 +167,12 @@ internal static class SequentialGate
     /// <param name="totalSeconds">Total wall-clock time budget.</param>
     /// <param name="macroSeconds">Wall-clock macro time budget.</param>
     /// <param name="endpointSeconds">Endpoint occupation duration in seconds.</param>
-    private static void RunBaseline(string dataset, string output, int totalSeconds, int macroSeconds, int endpointSeconds)
+    /// <returns>The standalone CLI exit code.</returns>
+    private static int RunBaseline(string dataset, string output, int totalSeconds, int macroSeconds, int endpointSeconds)
     {
-        int exit = SequentialUpperEnvelopeRunner.Run(["--sequential-upper-envelope", $"--dataset={dataset}",
+        return SequentialUpperEnvelopeRunner.Run(["--sequential-upper-envelope", $"--dataset={dataset}",
             $"--sequential-output={output}", $"--sequential-total={totalSeconds}", $"--sequential-macro={macroSeconds}",
             $"--endpoint-occupation-seconds={endpointSeconds}", "--repair-rounds-cap=3", "--threads=2"]);
-        Require(exit == 0, $"Sequential baseline did not complete. See {Path.Combine(output, "summary.json")}.");
     }
 
     /// <summary>Loads the actual run summary for assertion.</summary>

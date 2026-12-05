@@ -5,6 +5,12 @@ namespace GurobiTimetablingResearch.Optimization;
 internal sealed record ResourceTightLink(string First,string Second);
 internal static class ResourceTightSupport
 {
+    /// <summary>Return the maximum visit-to-visit hops for a size tier.</summary>
+    /// <param name="scale">One-based size tier from one through three.</param>
+    /// <param name="shallow">Whether to use the shorter hop limits.</param>
+    /// <returns>The maximum number of hops.</returns>
+    internal static int MaximumHops(int scale, bool shallow) => (shallow ? 1 : 2) << (scale - 1);
+
     internal static IReadOnlyList<ResourceTightLink> FromSolvedModel(GRBModel model,BasicMilpModel view,Func<double>? remaining=null)
     {
         var names=view.ArrivalVars.Concat(view.DepartureVars).ToDictionary(p=>p.Value.VarName,p=>p.Key,StringComparer.Ordinal);
@@ -35,14 +41,16 @@ internal static class ResourceTightSupport
     /// <param name="remaining">Optional remaining wall-clock seconds.</param>
     /// <param name="fromReleasedEvents">Whether released times also seed the link traversal.</param>
     /// <param name="quotaControl">Whether proximity fills the expansion's sized slots.</param>
+    /// <param name="disableQuotaExpansion">Whether to omit quota-driven releases.</param>
+    /// <param name="shallow">Whether to use the reduced traversal depth.</param>
     /// <returns>The expanded local repair scope.</returns>
     internal static ResourceNeighborhood ExpandWithQuota(TimetablingInstance instance,MasterSolutionSnapshot snapshot,
-        ResourceNeighborhood core,IReadOnlyList<ResourceTightLink> links,int scale,Func<double>? remaining=null,bool fromReleasedEvents=false, bool quotaControl = false, bool disableQuotaExpansion = false)
+        ResourceNeighborhood core,IReadOnlyList<ResourceTightLink> links,int scale,Func<double>? remaining=null,bool fromReleasedEvents=false, bool quotaControl = false, bool disableQuotaExpansion = false, bool shallow = false)
     {
         void CheckBudget() { if(remaining?.Invoke()<=0)throw new TimeoutException("Coupled blocking deadline expired."); }
         CheckBudget();
         if(scale is <1 or >3)throw new ArgumentOutOfRangeException(nameof(scale));
-        var expanded=Expand(instance,core,links,scale,remaining,fromReleasedEvents);
+        var expanded=Expand(instance,core,links,scale,remaining,fromReleasedEvents,shallow);
         if(links.Count==0 || disableQuotaExpansion)return expanded;
         var support = QuotaAblation.Expand(instance, snapshot, expanded.FreeTimeStopIds.Concat(core.FreeStopIds),
             Math.Max(64,core.FreeStopIds.Count), Math.Max(new[]{12,20,32}[scale-1],
@@ -62,7 +70,18 @@ internal static class ResourceTightSupport
             QuotaExpansions = [..core.QuotaExpansions ?? [], support]};
     }
 
-    internal static ResourceNeighborhood Expand(TimetablingInstance instance,ResourceNeighborhood core,IReadOnlyList<ResourceTightLink> links,int scale,Func<double>? remaining=null,bool fromReleasedEvents=false)
+    /// <summary>Traverse visit links to release additional times within the tier train cap.</summary>
+    /// <param name="instance">Original railway visits.</param>
+    /// <param name="core">Base released scope.</param>
+    /// <param name="links">Undirected visit links.</param>
+    /// <param name="scale">One-based size tier from one through three.</param>
+    /// <param name="remaining">Optional remaining construction budget in seconds.</param>
+    /// <param name="fromReleasedEvents">Whether released events accompany the seeds in the initial frontier.</param>
+    /// <param name="shallow">Whether to use one, two or four hops by size tier.</param>
+    /// <returns>The same base scope with additional event times released.</returns>
+    /// <exception cref="TimeoutException">The traversal expires before completing.</exception>
+    internal static ResourceNeighborhood Expand(TimetablingInstance instance,ResourceNeighborhood core,IReadOnlyList<ResourceTightLink> links,
+        int scale,Func<double>? remaining=null,bool fromReleasedEvents=false,bool shallow=false)
     {
         var times=core.FreeTimeStopIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var trains=times.Select(id=>instance.StopsById[id].TrainIndex).ToHashSet();
@@ -77,7 +96,8 @@ internal static class ResourceTightSupport
         // recovery follows tight rows from the already released train paths too.
         var frontier=(fromReleasedEvents?core.FreeTimeStopIds.Concat(core.SeedStopIds):core.SeedStopIds)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);HashSet<string> visited=[];
-        for(int depth=0;depth<new[]{2,4,8}[scale-1];depth++)
+        int maximumHops = MaximumHops(scale, shallow);
+        for(int depth=0;depth<maximumHops;depth++)
         {
             if(remaining?.Invoke()<=0)throw new TimeoutException("Tight support deadline expired.");
             HashSet<string> next=new(StringComparer.OrdinalIgnoreCase);

@@ -23,6 +23,8 @@ internal static class Program
     {
         if (args.Contains("--server-package", StringComparer.Ordinal))
             return ServerExperimentRunner.Run(args);
+        if (args.Length > 0 && args[0] == "--supplementary-package")
+            return SupplementaryExperimentRunner.Run(args);
         if (args.Contains("--strict-resource-repair", StringComparer.Ordinal))
             return StrictResourceRepairRunner.Run(args);
         if (args.Length==1 && args[0].StartsWith("--bound-build-provenance=",StringComparison.Ordinal))

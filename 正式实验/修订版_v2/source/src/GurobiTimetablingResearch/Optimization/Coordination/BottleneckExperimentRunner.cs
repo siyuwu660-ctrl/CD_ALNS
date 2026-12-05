@@ -10,7 +10,8 @@ namespace GurobiTimetablingResearch.Optimization;
 
 internal sealed record BottleneckExperimentOptions(string OutputDirectory,double TotalSeconds=2100,double SolveSeconds=1800,
     double ReserveSeconds=120,int Radius=4,int Seed=0,bool SafeSparse=true,bool SoftWindows=true,bool FixedOriginOrder=false,
-    bool FixStops=false,bool Cycle=false,string? SnapshotPath=null,string? ConflictReportPath=null,bool StopAtFirstCandidate=false,int? MacroCandidateRounds=null,int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds);
+    bool FixStops=false,bool Cycle=false,string? SnapshotPath=null,string? ConflictReportPath=null,bool StopAtFirstCandidate=false,int? MacroCandidateRounds=null,int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds,
+    int Threads=SolverThreadOptions.Default,int Workers=1);
 internal sealed record BottleneckExperimentResult(string Status,bool JointFeasible,bool CompleteMacroFeasible,
     double Seconds,int Rounds,double? FirstCandidateWallSeconds,double? FirstJointWallSeconds);
 
@@ -25,14 +26,22 @@ internal static class BottleneckExperimentRunner
             checked((int)Number("--experiment-radius=",4)),checked((int)Number("--experiment-seed=",0)),
             !args.Contains("--experiment-legacy-sparse"),!args.Contains("--experiment-no-soft"),args.Contains("--experiment-fixed-origin"),
             args.Contains("--experiment-fix-stops"),args.Contains("--experiment-cycle"),Value("--experiment-snapshot="),Value("--experiment-conflicts="),
-            EndpointOccupationSeconds:CheckerEndpointOccupationArgumentParser.Parse(args));
+            EndpointOccupationSeconds:CheckerEndpointOccupationArgumentParser.Parse(args),
+            Threads:SolverThreadOptions.Parse(args),Workers:RuntimeProvenance.ParseWorkers(args));
         var result=Solve(new NormalizedDatasetLoader().Load(Value("--dataset=")??throw new ArgumentException("Dataset required.")),options);
         Console.WriteLine(JsonSerializer.Serialize(result)); return result.Status=="Error"?2:0;
     }
 
     internal static string NoIncumbentStatus(int nativeStatus)=>nativeStatus==GRB.Status.INFEASIBLE?"UnknownRestrictedOrSparseInfeasible":"UnknownNoIncumbent";
+    /// <summary>Build and solve a quota-feasible sparse macro candidate within the configured phase budget.</summary>
+    /// <param name="instance">Normalized timetable input.</param>
+    /// <param name="options">Macro search budgets, solver thread limit and output location.</param>
+    /// <returns>The best phase status reached and its verification state.</returns>
+    /// <exception cref="ArgumentException">A phase budget or run option is invalid.</exception>
+    /// <exception cref="IOException">The evidence directory already exists.</exception>
     internal static BottleneckExperimentResult Solve(TimetablingInstance instance,BottleneckExperimentOptions options)
     {
+        SolverThreadOptions.Validate(options.Threads);
         if(!double.IsFinite(options.TotalSeconds) || options.TotalSeconds<=0 || !double.IsFinite(options.SolveSeconds) || options.SolveSeconds<=0 ||
             !double.IsFinite(options.ReserveSeconds) || options.ReserveSeconds<0 || options.ReserveSeconds>=options.TotalSeconds || options.Radius<0 || options.Seed<0 ||
             options.MacroCandidateRounds is <1 || options.Cycle && (!options.FixStops || options.SnapshotPath is null || options.ConflictReportPath is null))
@@ -50,12 +59,13 @@ internal static class BottleneckExperimentRunner
         var policy=ServiceWindowPolicy.Create(instance,new(options.SoftWindows));
         Write("configuration.json",new { options,instance.Meta,policy,scope=options.FixStops || options.FixedOriginOrder?"RestrictedSearch":"SparseMacroExperiment",
             endpointOccupationSeconds=options.EndpointOccupationSeconds,phaseOneUsesStationTrackOccupation=false,
+            threads=options.Threads,runtimeProvenance=RuntimeProvenance.Capture(options.Workers,options.Threads),
             binarySha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(typeof(BottleneckExperimentRunner).Assembly.Location))),
             globalLowerBound=(double?)null,warning="No timeout, local bound, or sparse-model infeasibility certifies original JH infeasibility. Soft windows are preferences. One seed is a pilot." });
         try
         {
             var cuts=StopTravelBudgetCutBuilder.Build(instance).AllCuts;
-            var seed=QuotaStopSkeletonSolver.Solve(instance,options.Seed,Math.Min(20,Math.Max(.01,SearchRemaining())),cuts);
+            var seed=QuotaStopSkeletonSolver.Solve(instance,options.Seed,Math.Min(20,Math.Max(.01,SearchRemaining())),cuts,threads:options.Threads);
             Write("seed.json",seed);
             if(!seed.IsQuotaFeasible) { status="UnknownQuotaSkeleton";return Finish(); }
             IReadOnlyDictionary<string,int> pattern=seed.Stops;
@@ -101,7 +111,7 @@ internal static class BottleneckExperimentRunner
                 FixedDiscreteModelReducer.Apply(model.Model,budgetSeconds:Math.Min(3,Math.Max(.001,SearchRemaining())));
                 using var compact=new PartialDiscreteModelCompiler(model.Model); build.Stop();
                 if(SearchRemaining()<=0) { status="UnknownBudgetDuringBuild"; break; }
-                compact.Model.Set(GRB.IntParam.Threads,4); compact.Model.Set(GRB.IntParam.Seed,options.Seed);
+                compact.Model.Set(GRB.IntParam.Threads,options.Threads); compact.Model.Set(GRB.IntParam.Seed,options.Seed);
                 compact.Model.Set(GRB.IntParam.MIPFocus,1); compact.Model.Set(GRB.IntParam.LogToConsole,0);
                 compact.Model.Set(GRB.IntParam.OutputFlag,1); compact.Model.Set(GRB.StringParam.LogFile,Path.Combine(output,$"round_{round:D3}.log"));
                 double limit=Math.Min(options.SolveSeconds,SearchRemaining()); compact.Model.Set(GRB.DoubleParam.TimeLimit,limit);
@@ -116,6 +126,7 @@ internal static class BottleneckExperimentRunner
                 firstCandidate??=wall.Elapsed.TotalSeconds;
                 if(Remaining()<=0) { status="UnknownBeforeCarrier"; break; }
                 compact.FixSourceToIncumbent(model.Model); model.Model.Set(GRB.DoubleParam.TimeLimit,Math.Min(10,Remaining()));
+                model.Model.Set(GRB.IntParam.Threads,options.Threads);
                 model.Model.Set(GRB.IntParam.SolutionLimit,1); model.Optimize();
                 if(!model.HasIncumbentSolution) { status="UnknownCandidateCarrier"; break; }
                 var candidate=MasterSolutionSnapshot.Capture(model,endpointOccupationSeconds:options.EndpointOccupationSeconds);
@@ -137,7 +148,7 @@ internal static class BottleneckExperimentRunner
                 else
                 {
                     var proof=Stages45JointVerifier.Verify(instance,candidate,policy,Remaining,options.SolveSeconds,output,round,
-                        Math.Max(0,3-repairs.Count),endpointOccupationSeconds:options.EndpointOccupationSeconds);
+                        Math.Max(0,3-repairs.Count),endpointOccupationSeconds:options.EndpointOccupationSeconds,stationWorkers:options.Threads);
                     complete|=proof.CompleteMacro; joint=proof.JointFeasible; status=proof.Status;
                     foreach(var repair in proof.MicroRepairs) repairs.TryAdd(repair.ComponentId,repair);
                     if(joint && proof.Canonical is not null)

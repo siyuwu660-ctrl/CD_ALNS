@@ -12,7 +12,7 @@ namespace GurobiTimetablingResearch.Optimization;
 public sealed record Stages03Options(string OutputDirectory,double TotalSeconds=180,double IterationSeconds=30,
     int Radius=4,int BatchSize=50,bool BuildOnly=false,bool CompleteRelations=false,bool ServiceWindows=true,
     IReadOnlyList<ServiceWindow>? ExplicitWindows=null,
-    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds);
+    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds,int Threads=SolverThreadOptions.Default);
 public sealed record Stages03Round(int Round,int Relations,int AddedEdges,double BuildSeconds,double ReduceSeconds,
     double SolveSeconds,double FixedCarrierSeconds,double CheckSeconds,double? FirstIncumbentSeconds,
     int? Violations,string Status,object Size,PartialDiscreteCompileAudit? Compact,double CompleteProofSeconds=0);
@@ -33,12 +33,14 @@ public static class Stages03Runner
         string dataset=Value("--dataset=") ?? throw new ArgumentException("Stages 0-3 requires explicit --dataset=path.");
         string output=Value("--stages-output=") ?? throw new ArgumentException("Stages 0-3 requires a new --stages-output=path.");
         string? saved = Value("--stages-verify-saved-joint=");
+        int threads = SolverThreadOptions.Parse(args);
         var loader = new NormalizedDatasetLoader();
         TimetablingInstance instance = saved is null ? loader.Load(dataset) : loader.LoadForSnapshotReplay(dataset);
         if (saved is not null)
         {
             if(Directory.Exists(output)) throw new IOException("Verification output must be a new directory.");
-            var verification=SavedJointSnapshotVerifier.Run(instance,saved,output,0.05,CheckerEndpointOccupationArgumentParser.ParseOptional(args));
+            var verification=SavedJointSnapshotVerifier.Run(instance,saved,output,0.05,CheckerEndpointOccupationArgumentParser.ParseOptional(args),
+                stationWorkers: threads);
             Console.WriteLine(JsonSerializer.Serialize(verification,Json));
             return verification.Passed ? 0 : verification.InsufficientTrackOrderEvidenceOnly ? 3 : 2;
         }
@@ -47,7 +49,7 @@ public static class Stages03Runner
         Stages03Options options=new(output,Number("--stages-total-seconds=",180),Number("--stages-iteration-seconds=",30),
             checked((int)Number("--stages-radius=",4)),checked((int)Number("--stages-batch-size=",50)),
             Flag("--stages-build-only"),Flag("--stages-complete-relations"),!Flag("--stages-disable-service-windows"),windows,
-            CheckerEndpointOccupationArgumentParser.Parse(args));
+            CheckerEndpointOccupationArgumentParser.Parse(args), threads);
         var result=Solve(instance,options);
         Console.WriteLine($"Stages 0-3: status={result.Status}, full_macro={result.CompleteMacroFeasible}, joint_UB=False, wall_seconds={result.TotalSeconds:F3}");
         return result.Status=="Error"?2:0;
@@ -58,6 +60,7 @@ public static class Stages03Runner
         if(!double.IsFinite(options.TotalSeconds) || options.TotalSeconds<=0 || !double.IsFinite(options.IterationSeconds) ||
             options.IterationSeconds<=0 || options.Radius<0 || options.BatchSize<=0) throw new ArgumentOutOfRangeException(nameof(options));
         StationEndpointOccupationPolicy.ResolveSavedSeconds(null,options.EndpointOccupationSeconds);
+        SolverThreadOptions.Validate(options.Threads);
         string output=Path.GetFullPath(options.OutputDirectory);
         if(Directory.Exists(output)) throw new IOException($"Refusing to overwrite experiment directory: {output}");
         Directory.CreateDirectory(output);
@@ -120,7 +123,7 @@ public static class Stages03Runner
                 compact.Model.Set(GRB.DoubleParam.TimeLimit,Math.Min(options.IterationSeconds,Math.Max(0.01,remaining-1)));
                 compact.Model.Set(GRB.IntParam.MIPFocus,1);
                 compact.Model.Set(GRB.IntParam.Seed,0);
-                compact.Model.Set(GRB.IntParam.Threads,4);
+                compact.Model.Set(GRB.IntParam.Threads,options.Threads);
                 compact.Model.Set(GRB.IntParam.SolutionLimit,1);
                 compact.Model.Set(GRB.IntParam.OutputFlag,1);
                 compact.Model.Set(GRB.IntParam.LogToConsole,0);
@@ -149,7 +152,7 @@ public static class Stages03Runner
                             {
                                 FullMacroCandidateVerification proof=FullMacroCandidateVerifier.Verify(instance,seed,policy,
                                     ()=>options.TotalSeconds-wall.Elapsed.TotalSeconds,options.IterationSeconds,
-                                    Path.Combine(output,$"round_{round:D3}_complete_carrier.log"));
+                                    Path.Combine(output,$"round_{round:D3}_complete_carrier.log"),threads:options.Threads);
                                 completeProofSeconds=proof.Seconds;
                                 Write(output,$"round_{round:D3}_complete_carrier.json",proof with { Snapshot=null });
                                 if(proof.Snapshot is null) status=proof.Status;

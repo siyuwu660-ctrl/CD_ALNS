@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text.Json;
 using GurobiTimetablingResearch.Domain;
@@ -44,21 +45,25 @@ internal static class ResourceConflictProfiler
     /// <param name="remaining">Remaining overall profiling time in seconds.</param>
     /// <param name="previous">Previous evaluation for the same instance, or null to evaluate all stations afresh.</param>
     /// <param name="preferred">Optional resource choices supplied by a repair for the candidate timetable.</param>
+    /// <param name="endpointOccupationSeconds">Endpoint track occupation duration in seconds.</param>
+    /// <param name="stationWorkers">Maximum simultaneous single-threaded searches for stations absent from the cache.</param>
     /// <returns>Station results and deterministic conflict guidance for the stations reached within the budget.</returns>
     internal static ResourceConflictProfile Evaluate(TimetablingInstance instance,MasterSolutionSnapshot snapshot,
         Func<double> remaining,ResourceConflictProfile? previous=null,IReadOnlyList<LocalMicroRepairSelectedAlternative>? preferred=null,
-        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds, int stationWorkers = 1)
     {
-        Dictionary<string,ResourceStationProfile> stations=new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string,ResourceStationProfile> cacheHitsByStation = new(StringComparer.OrdinalIgnoreCase);
+        List<StationProfileInput> misses = [];
         var trainById=instance.Trains.ToDictionary(t=>t.TrainIndex);
-        var groups=instance.TrainStops.GroupBy(s=>s.StationName,StringComparer.OrdinalIgnoreCase).ToArray();
+        var groups=instance.TrainStops.GroupBy(s=>s.StationName,StringComparer.OrdinalIgnoreCase)
+            .OrderBy(group => group.Key, StringComparer.Ordinal).ToArray();
         _ = StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds, endpointOccupationSeconds);
         var previousStations = ReferenceEquals(previous?.Instance, instance) && previous?.EndpointOccupationSeconds == endpointOccupationSeconds
             ? previous?.Stations : null;
         var ordersByStation = (snapshot.TrackOrders ?? []).Where(order => !string.IsNullOrWhiteSpace(order?.StationId))
             .ToLookup(order => order.StationId, StringComparer.OrdinalIgnoreCase);
         var choicesByStation = preferred?.ToLookup(choice => choice.StationName, StringComparer.OrdinalIgnoreCase);
-        int cacheHits = 0;
+        Func<double> stationRemaining = StationEvaluation.CaptureDeadline(remaining);
         foreach(var group in groups)
         {
             if(remaining()<=0) break;
@@ -105,16 +110,16 @@ internal static class ResourceConflictProfiler
             });
             if (cached is { Reusable: true } && cached.Status != MicroSolveStatus.Unknown && cached.Identity == identity)
             {
-                stations.Add(group.Key, cached);
-                cacheHits++;
+                cacheHitsByStation.Add(group.Key, cached);
                 continue;
             }
 
             assignmentRequirements ??= BuildStationRequirements(instance, snapshot, group, trainById, endpointOccupationSeconds);
             var trackIndex = new TrackOrderIndex(physical);
+            var fixedSectionOrders = new ReadOnlyDictionary<string, int>(sectionOrders);
             assignmentRequirements = assignmentRequirements.Select(requirement => requirement with
             {
-                SectionOrders = sectionOrders,
+                SectionOrders = fixedSectionOrders,
                 TrackOrders = trackIndex
             }).ToArray();
             if (domains is null)
@@ -126,92 +131,22 @@ internal static class ResourceConflictProfiler
                 foreach (var domain in domains)
                 {
                     for (int choiceIndex = 0; choiceIndex < domain.Count; choiceIndex++)
-                        domain[choiceIndex] = domain[choiceIndex] with { SectionOrders = sectionOrders, TrackOrders = trackIndex };
+                        domain[choiceIndex] = domain[choiceIndex] with { SectionOrders = fixedSectionOrders, TrackOrders = trackIndex };
                 }
             }
-            if(domains.Any(d=>d.Count==0))
-            {
-                stations.Add(group.Key, WithCacheMetadata(new(group.Key,identity,MicroSolveStatus.ProvenInfeasible,[],[],
-                    assignmentRequirements.Where((_,i)=>domains[i].Count==0).Select(r=>r.RequirementId).ToArray())));
-                continue;
-            }
-            int? Headway(int a,int b)=>instance.TryGetRouteHeadwayRule(a,b,out var rule)?rule!.MinHeadwaySeconds:null;
-            StationRouteTrackAlternative[]? proposed=null;
-            if(resourceChoices.Length==assignmentRequirements.Length && resourceChoices.Select(c=>c.RequirementId).Distinct(StringComparer.OrdinalIgnoreCase).Count()==assignmentRequirements.Length)
-            {
-                var choices=resourceChoices.ToDictionary(c=>c.RequirementId,StringComparer.OrdinalIgnoreCase);
-                var matched=domains.Select(d=>d.FirstOrDefault(a=>choices.TryGetValue(a.RequirementId,out var c) &&
-                    c.TrainIndex==a.TrainIndex && c.IsStop==a.IsStop && c.TrackName.Equals(a.TrackName,StringComparison.OrdinalIgnoreCase) &&
-                    c.IncomingRouteId==a.IncomingRoute?.RouteId && c.OutgoingRouteId==a.OutgoingRoute?.RouteId)).ToArray();
-                if(matched.All(a=>a is not null)) proposed=matched.Select(a=>a!).ToArray();
-            }
-            StationRouteTrackAssignmentResult? fixedResult=null;
-            if(proposed is not null)
-            {
-                var fixedRequirements=assignmentRequirements.Select(r=>{
-                    var a=proposed.First(a=>a.RequirementId==r.RequirementId);
-                    return r with { FeasibleTracks=[a.TrackName],IncomingRoutes=a.IncomingRoute is null?[]:[a.IncomingRoute],
-                        OutgoingRoutes=a.OutgoingRoute is null?[]:[a.OutgoingRoute] };
-                }).ToArray();
-                fixedResult=StationRouteTrackAssignmentSolver.Solve(fixedRequirements,Headway,
-                    new(250_000,TimeSpan.FromSeconds(Math.Max(.001,Math.Min(2,remaining())))));
-            }
-            var exact=fixedResult?.IsFeasible==true?fixedResult:StationRouteTrackAssignmentSolver.Solve(assignmentRequirements,Headway,
-                new(250_000,TimeSpan.FromSeconds(Math.Max(.001,Math.Min(2,remaining())))));
-            StationRouteTrackAlternative[] selected;
-            if(exact.IsFeasible) selected=exact.SelectedAlternatives.OrderBy(a=>a.TrainIndex).ToArray();
-            else
-            {
-                // Deterministic coordinate descent gives a comparable search score, not a bound.
-                selected=domains.Select(d=>d[0]).ToArray();
-                for(int pass=0;pass<12 && remaining()>0;pass++)
-                {
-                    bool changed=false;
-                    for(int i=0;i<domains.Length;i++)
-                    {
-                        var best=selected[i];double bestCost=Cost(best,i);
-                        foreach(var alternative in domains[i])
-                        {
-                            double cost=Cost(alternative,i);
-                            if(cost<bestCost-1e-6) { best=alternative;bestCost=cost; }
-                        }
-                        if(!Equals(best,selected[i])) { selected[i]=best;changed=true; }
-                    }
-                    if(!changed) break;
-                }
-                double Cost(StationRouteTrackAlternative value,int index)=>selected.Where((_,j)=>j!=index).Sum(other=>PairCost(value,other,Headway));
-            }
-            // A partial-slack MIP result is search guidance only. Validate its domain and
-            // evaluate every pair; never promote it to feasible just because its score is small.
-            double Total(StationRouteTrackAlternative[] a)
-            {
-                double value=0;for(int i=0;i<a.Length;i++) for(int j=i+1;j<a.Length;j++) value+=PairCost(a[i],a[j],Headway);
-                return value;
-            }
-            if(!exact.IsFeasible && proposed is not null && Total(proposed)<Total(selected)-1e-6) selected=proposed;
-            List<ResourcePairConflict> conflicts=[];
-            for(int a=0;a<selected.Length;a++) for(int b=a+1;b<selected.Length;b++)
-            {
-                double cost = StationRouteTrackAssignmentSolver.PairViolation(selected[a], selected[b], Headway, out bool incompatibleOrder);
-                if (incompatibleOrder || cost > TimetableTimePolicy.NumericToleranceSeconds)
-                    conflicts.Add(new(group.Key, selected[a].RequirementId, selected[b].RequirementId, cost, incompatibleOrder));
-            }
-            bool searchCompleted = fixedResult?.Status != MicroSolveStatus.Unknown &&
-                exact.InfeasibleCore?.MinimalityStatus != StationCoreMinimalityStatus.NonMinimalUnknown;
-            stations.Add(group.Key, WithCacheMetadata(new(group.Key, identity, exact.Status, selected, conflicts,
-                exact.InfeasibleCore?.RequirementIds ?? []), searchCompleted));
-
-            /// <summary>Attaches the local input signature and disallows reuse if any station computation hit its limit.</summary>
-            /// <param name="profile">The evaluated station status, assignments and conflicts.</param>
-            /// <param name="searchCompleted">Whether all attempted assignment searches completed within their limits.</param>
-            /// <returns>The station profile with its cache metadata.</returns>
-            ResourceStationProfile WithCacheMetadata(ResourceStationProfile profile, bool searchCompleted = true) => profile with
-            {
-                ClockAndStopIdentity = clockAndStopIdentity,
-                SectionOrderKeyCandidates = sectionKeyCandidates,
-                Reusable = searchCompleted && profile.Status != MicroSolveStatus.Unknown && remaining() > 0
-            };
+            misses.Add(new StationProfileInput(group.Key, identity, clockAndStopIdentity, Array.AsReadOnly(sectionKeyCandidates.ToArray()),
+                Array.AsReadOnly(assignmentRequirements),
+                Array.AsReadOnly(domains.Select(domain => (IReadOnlyList<StationRouteTrackAlternative>)domain.AsReadOnly()).ToArray()),
+                Array.AsReadOnly(resourceChoices)));
         }
+
+        int? Headway(int leading, int following) =>
+            instance.TryGetRouteHeadwayRule(leading, following, out var rule) ? rule!.MinHeadwaySeconds : null;
+        var evaluated = StationEvaluation.Run(misses, stationWorkers, stationRemaining,
+            (input, _) => EvaluateStation(input, Headway, stationRemaining));
+        var stations = cacheHitsByStation.Values.Concat(evaluated.OfType<ResourceStationProfile>())
+            .OrderBy(station => station.StationName, StringComparer.Ordinal)
+            .ToDictionary(station => station.StationName, StringComparer.OrdinalIgnoreCase);
         var all=stations.Values.SelectMany(s=>s.Conflicts).ToArray();
         int unknown=groups.Length-stations.Count+stations.Values.Count(s=>s.Status==MicroSolveStatus.Unknown);
         // Empty route domains contribute a finite search penalty.
@@ -219,8 +154,111 @@ internal static class ResourceConflictProfiler
         return new(stations,all,all.Sum(c=>c.Seconds)+missing,unknown,stations.Count==groups.Length && remaining()>0)
         {
             Instance = instance,
-            StationCacheHits = cacheHits,
+            StationCacheHits = cacheHitsByStation.Count,
             EndpointOccupationSeconds = endpointOccupationSeconds
+        };
+    }
+
+    /// <summary>Read-only fixed-clock inputs for one cache miss.</summary>
+    /// <param name="StationName">Business identifier used for deterministic aggregation.</param>
+    /// <param name="Identity">Signature of all inputs affecting this station.</param>
+    /// <param name="ClockAndStopIdentity">Clock and stop-pattern signature for dependency reuse.</param>
+    /// <param name="SectionOrderKeyCandidates">All relevant section order keys for the station domains.</param>
+    /// <param name="Requirements">Fixed visit data with section and track order evidence.</param>
+    /// <param name="Domains">Original route and track alternatives for each requirement.</param>
+    /// <param name="ResourceChoices">Optional alternative choices supplied by the calling repair.</param>
+    private sealed record StationProfileInput(string StationName, string Identity, string ClockAndStopIdentity,
+        IReadOnlyList<string> SectionOrderKeyCandidates, IReadOnlyList<StationAssignmentRequirement> Requirements,
+        IReadOnlyList<IReadOnlyList<StationRouteTrackAlternative>> Domains,
+        IReadOnlyList<LocalMicroRepairSelectedAlternative> ResourceChoices);
+
+    /// <summary>Computes one cache miss using single-threaded fixed-clock assignment and conflict scoring.</summary>
+    /// <param name="input">Fixed station requirements, ordering evidence and optional resource choices.</param>
+    /// <param name="headway">Directed lookup of original route headways in seconds.</param>
+    /// <param name="remaining">Thread-safe remaining overall time in seconds.</param>
+    /// <returns>The station result and its eligibility for cache reuse.</returns>
+    private static ResourceStationProfile EvaluateStation(StationProfileInput input, Func<int, int, int?> headway, Func<double> remaining)
+    {
+        var assignmentRequirements = input.Requirements;
+        var domains = input.Domains;
+        var resourceChoices = input.ResourceChoices;
+        if(domains.Any(d=>d.Count==0))
+            return WithCacheMetadata(new(input.StationName,input.Identity,MicroSolveStatus.ProvenInfeasible,[],[],
+                assignmentRequirements.Where((_,i)=>domains[i].Count==0).Select(r=>r.RequirementId).ToArray()));
+        StationRouteTrackAlternative[]? proposed=null;
+        if(resourceChoices.Count==assignmentRequirements.Count && resourceChoices.Select(c=>c.RequirementId).Distinct(StringComparer.OrdinalIgnoreCase).Count()==assignmentRequirements.Count)
+        {
+            var choices=resourceChoices.ToDictionary(c=>c.RequirementId,StringComparer.OrdinalIgnoreCase);
+            var matched=domains.Select(d=>d.FirstOrDefault(a=>choices.TryGetValue(a.RequirementId,out var c) &&
+                c.TrainIndex==a.TrainIndex && c.IsStop==a.IsStop && c.TrackName.Equals(a.TrackName,StringComparison.OrdinalIgnoreCase) &&
+                c.IncomingRouteId==a.IncomingRoute?.RouteId && c.OutgoingRouteId==a.OutgoingRoute?.RouteId)).ToArray();
+            if(matched.All(a=>a is not null)) proposed=matched.Select(a=>a!).ToArray();
+        }
+        StationRouteTrackAssignmentResult? fixedResult=null;
+        if(proposed is not null)
+        {
+            var fixedRequirements=assignmentRequirements.Select(r=>{
+                var a=proposed.First(a=>a.RequirementId==r.RequirementId);
+                return r with { FeasibleTracks=[a.TrackName],IncomingRoutes=a.IncomingRoute is null?[]:[a.IncomingRoute],
+                    OutgoingRoutes=a.OutgoingRoute is null?[]:[a.OutgoingRoute] };
+            }).ToArray();
+            fixedResult=StationRouteTrackAssignmentSolver.Solve(fixedRequirements,headway,
+                new(250_000,TimeSpan.FromSeconds(Math.Max(.001,Math.Min(2,remaining())))));
+        }
+        var exact=fixedResult?.IsFeasible==true?fixedResult:StationRouteTrackAssignmentSolver.Solve(assignmentRequirements,headway,
+            new(250_000,TimeSpan.FromSeconds(Math.Max(.001,Math.Min(2,remaining())))));
+        StationRouteTrackAlternative[] selected;
+        if(exact.IsFeasible) selected=exact.SelectedAlternatives.OrderBy(a=>a.TrainIndex).ToArray();
+        else
+        {
+            // Deterministic coordinate descent gives a comparable search score, not a bound.
+            selected=domains.Select(d=>d[0]).ToArray();
+            for(int pass=0;pass<12 && remaining()>0;pass++)
+            {
+                bool changed=false;
+                for(int i=0;i<domains.Count;i++)
+                {
+                    var best=selected[i];double bestCost=Cost(best,i);
+                    foreach(var alternative in domains[i])
+                    {
+                        double cost=Cost(alternative,i);
+                        if(cost<bestCost-1e-6) { best=alternative;bestCost=cost; }
+                    }
+                    if(!Equals(best,selected[i])) { selected[i]=best;changed=true; }
+                }
+                if(!changed) break;
+            }
+            double Cost(StationRouteTrackAlternative value,int index)=>selected.Where((_,j)=>j!=index).Sum(other=>PairCost(value,other,headway));
+        }
+        // A partial-slack MIP result is search guidance only. Validate its domain and
+        // evaluate every pair; never promote it to feasible just because its score is small.
+        double Total(StationRouteTrackAlternative[] a)
+        {
+            double value=0;for(int i=0;i<a.Length;i++) for(int j=i+1;j<a.Length;j++) value+=PairCost(a[i],a[j],headway);
+            return value;
+        }
+        if(!exact.IsFeasible && proposed is not null && Total(proposed)<Total(selected)-1e-6) selected=proposed;
+        List<ResourcePairConflict> conflicts=[];
+        for(int a=0;a<selected.Length;a++) for(int b=a+1;b<selected.Length;b++)
+        {
+            double cost = StationRouteTrackAssignmentSolver.PairViolation(selected[a], selected[b], headway, out bool incompatibleOrder);
+            if (incompatibleOrder || cost > TimetableTimePolicy.NumericToleranceSeconds)
+                conflicts.Add(new(input.StationName, selected[a].RequirementId, selected[b].RequirementId, cost, incompatibleOrder));
+        }
+        bool searchCompleted = fixedResult?.Status != MicroSolveStatus.Unknown &&
+            exact.InfeasibleCore?.MinimalityStatus != StationCoreMinimalityStatus.NonMinimalUnknown;
+        return WithCacheMetadata(new(input.StationName, input.Identity, exact.Status, selected, conflicts,
+            exact.InfeasibleCore?.RequirementIds ?? []), searchCompleted);
+
+        /// <summary>Attaches the local input signature and disallows reuse if any station computation hit its limit.</summary>
+        /// <param name="profile">The evaluated station status, assignments and conflicts.</param>
+        /// <param name="searchCompleted">Whether all attempted assignment searches completed within their limits.</param>
+        /// <returns>The station profile with its cache metadata.</returns>
+        ResourceStationProfile WithCacheMetadata(ResourceStationProfile profile, bool searchCompleted = true) => profile with
+        {
+            ClockAndStopIdentity = input.ClockAndStopIdentity,
+            SectionOrderKeyCandidates = input.SectionOrderKeyCandidates,
+            Reusable = searchCompleted && profile.Status != MicroSolveStatus.Unknown && remaining() > 0
         };
     }
 
@@ -229,6 +267,7 @@ internal static class ResourceConflictProfiler
     /// <param name="snapshot">Current arrival, departure and stop decisions.</param>
     /// <param name="stops">The station's visits in instance order.</param>
     /// <param name="trainById">Train lookup used to resolve the outgoing section from the next visit.</param>
+    /// <param name="endpointOccupationSeconds">Endpoint track occupation duration in seconds.</param>
     /// <returns>Assignment requirements without snapshot order state.</returns>
     private static StationAssignmentRequirement[] BuildStationRequirements(TimetablingInstance instance, MasterSolutionSnapshot snapshot,
         IEnumerable<TrainStopRecord> stops, IReadOnlyDictionary<int, TrainRecord> trainById, int endpointOccupationSeconds) =>
