@@ -804,7 +804,8 @@ public static class CheckerCheckpointStore
         BusinessObjectiveVector? BusinessObjective = null,
         TimetableSolutionRole SolutionRole = TimetableSolutionRole.WorkingSolution,
         OptimizationBoundReport? BoundReport = null,
-        List<VerifiedMicroAssignmentWitness>? VerifiedMicroAssignments = null)
+        List<VerifiedMicroAssignmentWitness>? VerifiedMicroAssignments = null,
+        List<TrackOrderWitness>? TrackOrders = null)
     {
         internal static SnapshotEnvelope From(MasterSolutionSnapshot snapshot) => new(
             snapshot.ObjectiveValue,
@@ -820,7 +821,7 @@ public static class CheckerCheckpointStore
             snapshot.BusinessObjective,
             snapshot.SolutionRole,
             snapshot.BoundReport,
-            snapshot.VerifiedMicroAssignments?.ToList() ?? []);
+            snapshot.VerifiedMicroAssignments?.ToList() ?? [], snapshot.TrackOrders?.ToList());
 
         internal MasterSolutionSnapshot ToSnapshot() => new(
             ObjectiveValue,
@@ -836,6 +837,6 @@ public static class CheckerCheckpointStore
             BusinessObjective,
             SolutionRole,
             BoundReport,
-            VerifiedMicroAssignments ?? []);
+            VerifiedMicroAssignments ?? [], TrackOrders: TrackOrders);
     }
 }

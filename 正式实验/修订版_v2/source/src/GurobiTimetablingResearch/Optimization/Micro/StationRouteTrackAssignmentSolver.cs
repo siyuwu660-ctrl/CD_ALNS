@@ -14,7 +14,9 @@ internal sealed record StationAssignmentRequirement(
     double OccupationEndSeconds,
     IReadOnlyList<RouteRecord> IncomingRoutes,
     IReadOnlyList<RouteRecord> OutgoingRoutes,
-    IReadOnlyList<string> FeasibleTracks);
+    IReadOnlyList<string> FeasibleTracks,
+    IReadOnlyDictionary<string, int>? SectionOrders = null,
+    TrackOrderIndex? TrackOrders = null, bool RequireTrackEvidence = false);
 
 internal sealed record StationRouteTrackAlternative(
     string RequirementId,
@@ -26,7 +28,9 @@ internal sealed record StationRouteTrackAlternative(
     double OccupationEndSeconds,
     RouteRecord? IncomingRoute,
     RouteRecord? OutgoingRoute,
-    string TrackName);
+    string TrackName,
+    IReadOnlyDictionary<string, int>? SectionOrders = null,
+    TrackOrderIndex? TrackOrders = null, bool RequireTrackEvidence = false);
 
 internal enum StationCoreMinimalityStatus
 {
@@ -131,8 +135,8 @@ internal static class StationRouteTrackAssignmentSolver
         {
             if(remaining?.Invoke()<=0) return Rejected("Fixed resource validation deadline expired.");
             if(!byId.TryGetValue(req.RequirementId,out var w) || w.TrainIndex!=req.TrainIndex || w.IsStop!=req.IsStop ||
-                w.ArrivalSeconds is double arrival && (!double.IsFinite(arrival) || Math.Abs(arrival-req.ArrivalSeconds)>1e-6) ||
-                w.DepartureSeconds is double departure && (!double.IsFinite(departure) || Math.Abs(departure-req.DepartureSeconds)>1e-6))
+                w.ArrivalSeconds is double arrival && (!double.IsFinite(arrival) || Math.Abs(arrival-req.ArrivalSeconds)>ToleranceSeconds) ||
+                w.DepartureSeconds is double departure && (!double.IsFinite(departure) || Math.Abs(departure-req.DepartureSeconds)>ToleranceSeconds))
                 return Rejected("Fixed resource assignment has wrong event identity.");
             var choice=BuildAlternatives(req).FirstOrDefault(a=>a.TrackName.Equals(w.TrackName,StringComparison.OrdinalIgnoreCase) &&
                 a.IncomingRoute?.RouteId==w.IncomingRouteId && a.OutgoingRoute?.RouteId==w.OutgoingRouteId);
@@ -321,7 +325,7 @@ internal static class StationRouteTrackAssignmentSolver
                     requirement.OccupationEndSeconds,
                     incomingRoute,
                     outgoingRoute,
-                    trackName));
+                    trackName, requirement.SectionOrders, requirement.TrackOrders, requirement.RequireTrackEvidence));
             }
         }
 
@@ -391,57 +395,111 @@ internal static class StationRouteTrackAssignmentSolver
         internal long ExploredNodes { get; set; }
     }
 
-    private static bool AreCompatible(
-        StationRouteTrackAlternative first,
-        StationRouteTrackAlternative second,
-        Func<int, int, int?> findRecordedHeadway)
-    {
-        if (            string.Equals(first.TrackName, second.TrackName, StringComparison.OrdinalIgnoreCase) &&
-            first.OccupationStartSeconds < second.OccupationEndSeconds - ToleranceSeconds &&
-            first.OccupationEndSeconds > second.OccupationStartSeconds + ToleranceSeconds)
-        {
-            return false;
-        }
+    /// <summary>Checks the two selected occupations and every nonempty ordered route pair.</summary>
+    /// <param name="first">First selected visit.</param>
+    /// <param name="second">Second selected visit.</param>
+    /// <param name="findRecordedHeadway">Original directed headway lookup.</param>
+    /// <returns>True when the assignments satisfy physical and route order.</returns>
+    private static bool AreCompatible(StationRouteTrackAlternative first, StationRouteTrackAlternative second,
+        Func<int, int, int?> findRecordedHeadway) =>
+        first.TrainIndex == second.TrainIndex ||
+        PairViolation(first, second, findRecordedHeadway, out bool incompatibleOrder) == 0 && !incompatibleOrder;
 
-        foreach ((RouteRecord Route, double Time) firstEvent in BuildEvents(first))
+    /// <summary>Scores occupation and headway deficits using the same directions as the feasibility search.</summary>
+    /// <param name="first">First selected visit with its section order evidence.</param>
+    /// <param name="second">Second selected visit.</param>
+    /// <param name="headway">Directed lookup of the selected routes in the source table.</param>
+    /// <param name="incompatibleOrder">True when the track and section order bits contradict one another.</param>
+    /// <returns>The sum of measured deficits in seconds.</returns>
+    internal static double PairViolation(StationRouteTrackAlternative first, StationRouteTrackAlternative second,
+        Func<int, int, int?> headway, out bool incompatibleOrder)
+    {
+        double cost = EvaluatePair(first, second, headway, out incompatibleOrder, out _);
+        return cost;
+    }
+
+    /// <summary>Records the single order chosen for every pair in the station assignment.</summary>
+    internal static IReadOnlyList<TrackOrderWitness> CaptureOrders(string station,
+        IReadOnlyList<StationRouteTrackAlternative> choices, Func<int, int, int?> headway)
+    {
+        List<TrackOrderWitness> result = [];
+        for (int i = 0; i < choices.Count; i++)
+        for (int j = i + 1; j < choices.Count; j++)
         {
-            foreach ((RouteRecord Route, double Time) secondEvent in BuildEvents(second))
+            var left = choices[i];
+            var right = choices[j];
+            if (left.TrainIndex == right.TrainIndex || !string.Equals(left.TrackName, right.TrackName, StringComparison.OrdinalIgnoreCase)) continue;
+            double cost = EvaluatePair(left, right, headway, out bool invalid, out var direction);
+            if (invalid || cost > 0 || direction is not (SelectedRouteEventOrder.FirstBeforeSecond or SelectedRouteEventOrder.SecondBeforeFirst))
+                throw new InvalidOperationException($"Cannot capture invalid track order at {station}: {left.RequirementId}, {right.RequirementId}");
+            bool forward = direction == SelectedRouteEventOrder.FirstBeforeSecond;
+            result.Add(new(station, left.TrackName, forward ? left.RequirementId : right.RequirementId,
+                forward ? right.RequirementId : left.RequirementId));
+        }
+        return result;
+    }
+
+    /// <summary>Checks a supplied track order, or chooses one during the construction of a new assignment.</summary>
+    private static double EvaluatePair(StationRouteTrackAlternative first, StationRouteTrackAlternative second,
+        Func<int, int, int?> headway, out bool incompatibleOrder, out SelectedRouteEventOrder direction)
+    {
+        incompatibleOrder = false;
+        direction = SelectedRouteEventOrder.None;
+        if (first.TrainIndex == second.TrainIndex) return 0;
+        bool sameTrack = string.Equals(first.TrackName, second.TrackName, StringComparison.OrdinalIgnoreCase);
+        var orders = first.SectionOrders ?? second.SectionOrders;
+        var route = first.IncomingRoute ?? first.OutgoingRoute;
+        var saved = route is null ? SelectedRouteEventOrder.None :
+            (first.TrackOrders ?? second.TrackOrders)?.Find(route.StationName, first.TrackName, first.RequirementId, second.RequirementId)
+            ?? SelectedRouteEventOrder.None;
+        var order = StationVisitOrder.Resolve(sameTrack, first.OccupationStartSeconds, first.OccupationEndSeconds,
+            second.OccupationStartSeconds, second.OccupationEndSeconds,
+            StationVisitOrder.Section(orders, first.TrainIndex, second.TrainIndex, first.IncomingRoute?.SectionName, second.IncomingRoute?.SectionName),
+            StationVisitOrder.Section(orders, first.TrainIndex, second.TrainIndex, first.OutgoingRoute?.SectionName, second.OutgoingRoute?.SectionName), saved);
+        direction = order.Track;
+        incompatibleOrder = order.Inconsistent;
+        if (order.TrackOverlap)
+            return Math.Min(first.OccupationEndSeconds - second.OccupationStartSeconds, second.OccupationEndSeconds - first.OccupationStartSeconds);
+        double violation = 0;
+        if (direction == SelectedRouteEventOrder.UnwitnessedTrackTie)
+        {
+            if (first.RequireTrackEvidence || second.RequireTrackEvidence)
             {
-                if (!EventsAreCompatible(firstEvent, secondEvent, findRecordedHeadway))
-                {
-                    return false;
-                }
+                incompatibleOrder = true;
+                return 0;
             }
+            // This is a new station decision. Every route pair is checked against each candidate track order as a group.
+            bool direct = string.Compare(first.RequirementId, second.RequirementId, StringComparison.OrdinalIgnoreCase) < 0;
+            order = order with { Track = direct ? SelectedRouteEventOrder.FirstBeforeSecond : SelectedRouteEventOrder.SecondBeforeFirst };
+            CheckAll();
+            if (violation > 0)
+            {
+                double initial = violation;
+                var initialOrder = order;
+                order = order with { Track = direct ? SelectedRouteEventOrder.SecondBeforeFirst : SelectedRouteEventOrder.FirstBeforeSecond };
+                violation = 0;
+                CheckAll();
+                if (initial <= violation) { order = initialOrder; violation = initial; }
+            }
+            direction = order.Track;
         }
+        else CheckAll();
+        return violation;
 
-        return true;
-    }
-
-    private static IReadOnlyList<(RouteRecord Route, double Time)> BuildEvents(StationRouteTrackAlternative alternative)
-    {
-        List<(RouteRecord Route, double Time)> events = new();
-        if (alternative.IncomingRoute is not null)
+        void CheckAll()
         {
-            events.Add((alternative.IncomingRoute, alternative.ArrivalSeconds));
+            Check(first.IncomingRoute, first.ArrivalSeconds, true, second.IncomingRoute, second.ArrivalSeconds, true);
+            Check(first.IncomingRoute, first.ArrivalSeconds, true, second.OutgoingRoute, second.DepartureSeconds, false);
+            Check(first.OutgoingRoute, first.DepartureSeconds, false, second.IncomingRoute, second.ArrivalSeconds, true);
+            Check(first.OutgoingRoute, first.DepartureSeconds, false, second.OutgoingRoute, second.DepartureSeconds, false);
         }
-        if (alternative.OutgoingRoute is not null)
+        void Check(RouteRecord? left, double leftTime, bool leftIncoming, RouteRecord? right, double rightTime, bool rightIncoming)
         {
-            events.Add((alternative.OutgoingRoute, alternative.DepartureSeconds));
+            if (left is null || right is null) return;
+            var decision = SelectedRouteEventHeadwayPolicy.Evaluate(left.RouteId, leftTime, right.RouteId, rightTime, headway,
+                order.For(leftIncoming, rightIncoming));
+            if (decision.Kind == SelectedRouteEventHeadwayDecisionKind.Violated)
+                violation += Math.Max(0, decision.RequiredHeadwaySeconds - decision.RealizedGapSeconds);
         }
-        return events;
-    }
-
-    private static bool EventsAreCompatible(
-        (RouteRecord Route, double Time) first,
-        (RouteRecord Route, double Time) second,
-        Func<int, int, int?> findRecordedHeadway)
-    {
-        SelectedRouteEventHeadwayDecision decision = SelectedRouteEventHeadwayPolicy.Evaluate(
-            first.Route.RouteId,
-            first.Time,
-            second.Route.RouteId,
-            second.Time,
-            findRecordedHeadway);
-        return decision.Kind != SelectedRouteEventHeadwayDecisionKind.Violated;
     }
 }

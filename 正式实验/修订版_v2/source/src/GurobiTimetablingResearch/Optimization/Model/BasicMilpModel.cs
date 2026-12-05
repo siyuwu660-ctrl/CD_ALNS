@@ -89,6 +89,9 @@ public sealed class BasicMilpModel : IDisposable
     public int PromotedMicroConditionalConstraintCount { get; internal set; }
     internal IList<PromotedMicroChoiceVariableBinding> PromotedMicroChoiceBindings { get; } =
         new List<PromotedMicroChoiceVariableBinding>();
+    internal List<StationMicroRepairAugmentation> PhysicalStationExtensions { get; } = [];
+    internal List<TrackOrderWitness> FixedPhysicalTrackOrders { get; } = [];
+
     internal IList<PromotedMicroOrderVariableBinding> PromotedMicroOrderBindings { get; } =
         new List<PromotedMicroOrderVariableBinding>();
     public IList<PromotedMicroBuildDiagnostic> PromotedMicroBuildDiagnostics { get; } =

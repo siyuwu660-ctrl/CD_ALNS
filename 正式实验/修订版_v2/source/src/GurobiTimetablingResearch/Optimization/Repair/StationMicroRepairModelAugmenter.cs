@@ -41,14 +41,18 @@ internal sealed class StationMicroRepairAugmentation
 {
     private readonly IReadOnlyList<(StationMicroRequirement Requirement, StationRouteTrackAlternative Alternative, GRBVar Variable)> _choices;
 
+    private readonly IReadOnlyList<(string First, string Second, bool Forward)> _fixedTrackOrders;
+
     internal StationMicroRepairAugmentation(
         IReadOnlyList<(StationMicroRequirement Requirement, StationRouteTrackAlternative Alternative, GRBVar Variable)> choices,
         int conditionalConstraintCount,
         int orderVariableCount,
         int legacyOrderVariableCount,
         int boundPrunedRelationCount,
-        IReadOnlyList<PromotedMicroOrderVariableBinding> orderBindings)
+        IReadOnlyList<PromotedMicroOrderVariableBinding> orderBindings,
+        IReadOnlyList<(string First, string Second, bool Forward)>? fixedTrackOrders = null)
     {
+        _fixedTrackOrders = fixedTrackOrders ?? [];
         _choices = choices;
         ConditionalConstraintCount = conditionalConstraintCount;
         OrderVariableCount = orderVariableCount;
@@ -91,6 +95,63 @@ internal sealed class StationMicroRepairAugmentation
         .ThenBy(choice => choice.RequirementId, StringComparer.Ordinal)
         .ToList();
 
+    /// <summary>Reads active physical orders from the incumbent, including directions fixed by bound pruning.</summary>
+    /// <returns>One order for each selected same-track pair represented by this station extension.</returns>
+    internal IReadOnlyList<TrackOrderWitness> CaptureSelectedTrackOrders() =>
+        CaptureTrackOrders(ChoiceBindings, OrderBindings, _fixedTrackOrders);
+
+    /// <summary>Captures track, visit and physical direction for active station alternatives only.</summary>
+    internal static IReadOnlyList<TrackOrderWitness> CaptureTrackOrders(
+        IEnumerable<PromotedMicroChoiceVariableBinding> choices, IEnumerable<PromotedMicroOrderVariableBinding> orders,
+        IEnumerable<(string First, string Second, bool Forward)> fixedOrders)
+    {
+        var selected = choices.Where(choice => choice.Variable.X >= 0.5)
+            .ToDictionary(choice => choice.RequirementId, StringComparer.OrdinalIgnoreCase);
+        List<TrackOrderWitness> result = [];
+        foreach (var pair in fixedOrders) Capture(pair.First, pair.Second, pair.Forward);
+        foreach (var binding in orders.Where(order => order.Kind == PromotedMicroOrderKind.TrackOccupation))
+            Capture(binding.FirstRequirementId, binding.SecondRequirementId, binding.Variable.X >= 0.5);
+        return result;
+
+        void Capture(string first, string second, bool forward)
+        {
+            if (selected.TryGetValue(first, out var left) && selected.TryGetValue(second, out var right) &&
+                string.Equals(left.TrackName, right.TrackName, StringComparison.OrdinalIgnoreCase))
+                result.Add(new(left.StationName, left.TrackName, forward ? first : second, forward ? second : first));
+        }
+    }
+
+    /// <summary>Fixes active promoted track decisions to the certified order using unit choice coefficients.</summary>
+    /// <param name="model">Model owning this station extension.</param>
+    /// <param name="evidence">Physical decisions of the fixed resource assignment.</param>
+    /// <param name="prefix">Unique group name for the added rows.</param>
+    /// <returns>Names of the active-choice implications added to the model.</returns>
+    internal IReadOnlyList<string> BindFixedOrders(BasicMilpModel model, TrackOrderIndex evidence, string prefix)
+    {
+        List<string> added = [];
+        var byVisit = _choices.ToLookup(choice => choice.Requirement.StopId, StringComparer.OrdinalIgnoreCase);
+        int index = 0;
+        foreach (var order in OrderBindings.Where(item => item.Kind == PromotedMicroOrderKind.TrackOccupation))
+        {
+            var rightTracks = byVisit[order.SecondRequirementId].ToLookup(choice => choice.Alternative.TrackName, StringComparer.OrdinalIgnoreCase);
+            foreach (var left in byVisit[order.FirstRequirementId].GroupBy(choice => choice.Alternative.TrackName, StringComparer.OrdinalIgnoreCase))
+            {
+                var selected = evidence.Find(order.StationName, left.Key, order.FirstRequirementId, order.SecondRequirementId);
+                if (selected == SelectedRouteEventOrder.None || !rightTracks.Contains(left.Key)) continue;
+                GRBLinExpr choices = new();
+                foreach (var alternative in left) choices.AddTerm(1, alternative.Variable);
+                foreach (var alternative in rightTracks[left.Key]) choices.AddTerm(1, alternative.Variable);
+                string name = $"{prefix}_{index++}";
+                if (selected == SelectedRouteEventOrder.FirstBeforeSecond)
+                    model.Model.AddConstr(order.Variable - choices, GRB.GREATER_EQUAL, -1, name);
+                else
+                    model.Model.AddConstr(order.Variable + choices, GRB.LESS_EQUAL, 2, name);
+                added.Add(name);
+            }
+        }
+        return added;
+    }
+
     internal PromotedMicroComponent BuildPromotedComponent(
         string stationName,
         string sourceCore,
@@ -131,13 +192,24 @@ internal static class StationMicroRepairModelAugmenter
 {
     private const double BigM = 172800.0;
 
+    /// <summary>Adds exact station choice, occupation and directed separation rows to the borrowed model.</summary>
+    /// <param name="model">Macro model and its original station event and section-order bindings.</param>
+    /// <param name="requirements">Legal stop/pass domains for the visits at one station.</param>
+    /// <param name="endpointOccupationSeconds">Physical endpoint occupation duration in seconds.</param>
+    /// <param name="allowedAlternativesByRequirement">Optional restrictions on admissible route-track choices.</param>
+    /// <param name="variablePrefix">Name prefix for this station's variables and rows.</param>
+    /// <param name="remaining">Optional remaining construction time in seconds.</param>
+    /// <param name="maximumRows">Available conditional-row budget.</param>
+    /// <param name="maximumAlternatives">Available choice and order integer budget.</param>
+    /// <param name="fixedSectionOrders">Section-order values eliminated by a compiled local model.</param>
+    /// <returns>Choice and order bindings and the number of conditional rows constructed.</returns>
     internal static StationMicroRepairAugmentation Apply(
         BasicMilpModel model,
         IReadOnlyList<StationMicroRequirement> requirements,
         int endpointOccupationSeconds,
         IReadOnlyDictionary<string, IReadOnlyList<PromotedRouteTrackAlternative>>? allowedAlternativesByRequirement = null,
         string variablePrefix = "micro",Func<double>? remaining=null,int? maximumRows=null,int? maximumAlternatives=null,
-        bool occupationOnlyForStops=false)
+        IReadOnlyDictionary<string,int>? fixedSectionOrders=null)
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(requirements);
@@ -211,6 +283,7 @@ internal static class StationMicroRepairModelAugmenter
         int legacyOrderVariableCount = 0;
         int boundPrunedRelationCount = 0;
         List<PromotedMicroOrderVariableBinding> orderBindings = [];
+        List<(string First, string Second, bool Forward)> fixedTrackOrders = [];
         int reservedRows=0;
         void ReserveRows(int count)
         {
@@ -272,22 +345,28 @@ internal static class StationMicroRepairModelAugmenter
             for (int secondRequirementIndex = firstRequirementIndex + 1; secondRequirementIndex < choicesByRequirement.Count; secondRequirementIndex++)
             {
                 CheckBudget();
+                if (choicesByRequirement[firstRequirementIndex].Choices[0].Requirement.TrainIndex ==
+                    choicesByRequirement[secondRequirementIndex].Choices[0].Requirement.TrainIndex)
+                    continue;
                 string pairName = $"r{firstRequirementIndex}_{secondRequirementIndex}";
                 CompactRelationBuildCounts occupationCounts = AddCompactOccupationDisjunctions(
                     model,
-                    occupationOnlyForStops?Stopping(choicesByRequirement[firstRequirementIndex]):choicesByRequirement[firstRequirementIndex],
-                    occupationOnlyForStops?Stopping(choicesByRequirement[secondRequirementIndex]):choicesByRequirement[secondRequirementIndex],
+                    choicesByRequirement[firstRequirementIndex],
+                    choicesByRequirement[secondRequirementIndex],
                     endpointOccupationSeconds,
                     pairName,
                     variablePrefix,
-                    orderBindings,ReserveRows,ReserveOrder);
+                    orderBindings,ReserveRows,ReserveOrder,out OrderLiteral? trackOrder);
+                if (trackOrder is { Variable: null })
+                    fixedTrackOrders.Add((choicesByRequirement[firstRequirementIndex].RequirementId,
+                        choicesByRequirement[secondRequirementIndex].RequirementId, trackOrder.Value));
                 CompactRelationBuildCounts routeCounts = AddCompactRouteHeadways(
                     model,
                     choicesByRequirement[firstRequirementIndex],
                     choicesByRequirement[secondRequirementIndex],
                     pairName,
                     variablePrefix,
-                    orderBindings,ReserveRows,ReserveOrder,CheckBudget);
+                    orderBindings,ReserveRows,ReserveOrder,CheckBudget,trackOrder,fixedSectionOrders);
                 conditionalConstraintCount += occupationCounts.ConstraintCount + routeCounts.ConstraintCount;
                 orderVariableCount += occupationCounts.OrderVariableCount + routeCounts.OrderVariableCount;
                 legacyOrderVariableCount += occupationCounts.LegacyOrderVariableCount + routeCounts.LegacyOrderVariableCount;
@@ -302,9 +381,21 @@ internal static class StationMicroRepairModelAugmenter
             orderVariableCount,
             legacyOrderVariableCount,
             boundPrunedRelationCount,
-            orderBindings);
+            orderBindings, fixedTrackOrders);
     }
 
+    /// <summary>Builds one order for all common-track alternatives of two visits, including point occupations.</summary>
+    /// <param name="model">Macro model supplying event clocks and valid bounds.</param>
+    /// <param name="firstGroup">Choices of the first visit.</param>
+    /// <param name="secondGroup">Choices of the second visit.</param>
+    /// <param name="endpointOccupationSeconds">Endpoint occupation duration in seconds.</param>
+    /// <param name="pairName">Visit pair identifier.</param>
+    /// <param name="variablePrefix">Station binding name prefix.</param>
+    /// <param name="orderBindings">Receives newly created order variables.</param>
+    /// <param name="reserveRows">Checks the conditional-row budget.</param>
+    /// <param name="reserveOrder">Checks the integer budget.</param>
+    /// <param name="trackOrder">Receives the first-before-second literal if a common track exists.</param>
+    /// <returns>Counts of actual variables, conditional rows and pruned relations.</returns>
     private static CompactRelationBuildCounts AddCompactOccupationDisjunctions(
         BasicMilpModel model,
         RequirementChoiceGroup firstGroup,
@@ -312,8 +403,10 @@ internal static class StationMicroRepairModelAugmenter
         int endpointOccupationSeconds,
         string pairName,
         string variablePrefix,
-        ICollection<PromotedMicroOrderVariableBinding> orderBindings,Action<int> reserveRows,Action reserveOrder)
+        ICollection<PromotedMicroOrderVariableBinding> orderBindings,Action<int> reserveRows,Action reserveOrder,
+        out OrderLiteral? trackOrder)
     {
+        trackOrder = null;
         Dictionary<string, IReadOnlyList<Choice>> firstByTrack = firstGroup.Choices
             .GroupBy(choice => choice.Alternative.TrackName, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => (IReadOnlyList<Choice>)group.ToList(), StringComparer.OrdinalIgnoreCase);
@@ -341,9 +434,20 @@ internal static class StationMicroRepairModelAugmenter
             model,
             second.Requirement,
             endpointOccupationSeconds);
-        if (secondOccupation.StartLowerBound - firstOccupation.EndUpperBound >= 0.0 ||
-            firstOccupation.StartLowerBound - secondOccupation.EndUpperBound >= 0.0)
+        // A zero-duration tie admits two physical orders. Keep its shared decision.
+        // Only a direction proved feasible and a converse proved impossible fixes it.
+        double tolerance = TimetableTimePolicy.NumericToleranceSeconds;
+        bool forwardGuaranteed = secondOccupation.StartLowerBound - firstOccupation.EndUpperBound >=
+            (secondOccupation.StartLowerBound == secondOccupation.StartUpperBound &&
+             firstOccupation.EndLowerBound == firstOccupation.EndUpperBound ? -tolerance : 0);
+        bool reverseGuaranteed = firstOccupation.StartLowerBound - secondOccupation.EndUpperBound >=
+            (firstOccupation.StartLowerBound == firstOccupation.StartUpperBound &&
+             secondOccupation.EndLowerBound == secondOccupation.EndUpperBound ? -tolerance : 0);
+        bool reverseImpossible = firstOccupation.StartUpperBound - secondOccupation.EndLowerBound < -tolerance;
+        bool forwardImpossible = secondOccupation.StartUpperBound - firstOccupation.EndLowerBound < -tolerance;
+        if ((forwardGuaranteed && reverseImpossible) || (reverseGuaranteed && forwardImpossible))
         {
+            trackOrder = new(null, forwardGuaranteed, false);
             return new CompactRelationBuildCounts(0, 0, legacyCount, commonTracks.Count);
         }
 
@@ -355,6 +459,7 @@ internal static class StationMicroRepairModelAugmenter
             0.0,
             GRB.BINARY,
             $"{variablePrefix}_track_order_{pairName}");
+        trackOrder = new(firstBeforeSecond, false, false);
         orderBindings.Add(new(
             first.Requirement.StationName,
             firstGroup.RequirementId,
@@ -376,7 +481,7 @@ internal static class StationMicroRepairModelAugmenter
                 firstOccupation.StartExpression - secondOccupation.EndExpression,
                 firstOccupation.StartLowerBound - secondOccupation.EndUpperBound,
                 0.0,
-                firstBeforeSecond,
+                trackOrder,
                 firstByTrack[track],
                 secondByTrack[track],
                 $"{variablePrefix}_track_{pairName}_t{trackIndex}");
@@ -386,16 +491,76 @@ internal static class StationMicroRepairModelAugmenter
         return new CompactRelationBuildCounts(1, constraintCount, legacyCount, 0);
     }
 
-    private static RequirementChoiceGroup Stopping(RequirementChoiceGroup group)
-        =>new(group.RequirementId,group.Choices.Where(c=>c.Requirement.IsStop).ToList());
+    /// <summary>Represents "first visit leads second" as a binary, its complement, or a fixed truth value.</summary>
+    private sealed record OrderLiteral(GRBVar? Variable, bool Value, bool Complement)
+    {
+        /// <summary>Returns a unit-coefficient affine expression for the oriented Boolean.</summary>
+        internal GRBLinExpr Expression()
+        {
+            GRBLinExpr expression = new();
+            if (Variable is null) expression.AddConstant(Value ? 1 : 0);
+            else
+            {
+                if (Complement) expression.AddConstant(1);
+                expression.AddTerm(Complement ? -1 : 1, Variable);
+            }
+            return expression;
+        }
+    }
 
+    /// <summary>Resolves the original train-pair encoding of the common incoming or outgoing section.</summary>
+    /// <param name="model">Macro variables, whose section keys retain their original train ordering.</param>
+    /// <param name="first">First station visit.</param>
+    /// <param name="second">Second station visit.</param>
+    /// <param name="firstSide">Incoming or outgoing event of the first visit.</param>
+    /// <param name="secondSide">Incoming or outgoing event of the second visit.</param>
+    /// <param name="fixedOrders">Section bits eliminated during local compilation.</param>
+    /// <returns>First-before-second literal for the common section, or null when no shared section variable exists.</returns>
+    private static OrderLiteral? SectionOrder(BasicMilpModel model, StationMicroRequirement first,
+        StationMicroRequirement second, string firstSide, string secondSide, IReadOnlyDictionary<string,int>? fixedOrders)
+    {
+        if (firstSide != secondSide) return null;
+        string? section = firstSide == "in" ? first.IncomingSectionName : first.OutgoingSectionName;
+        string? other = secondSide == "in" ? second.IncomingSectionName : second.OutgoingSectionName;
+        if (section is null || !string.Equals(section, other, StringComparison.OrdinalIgnoreCase)) return null;
+        foreach (bool direct in new[] { true, false })
+        {
+            string key = BasicMilpModelBuilder.BuildSectionPrecedenceKey(section,
+                direct ? first.TrainIndex : second.TrainIndex, direct ? second.TrainIndex : first.TrainIndex);
+            // The section binary is zero when the first train in the stored key leads.
+            if (model.SectionPrecedenceVars.TryGetValue(key, out GRBVar? sectionVariable))
+            {
+                if (sectionVariable.LB == sectionVariable.UB)
+                    return new(null, (sectionVariable.LB < .5) == direct, false);
+                return new(sectionVariable, false, direct);
+            }
+            if (fixedOrders is not null && fixedOrders.TryGetValue(key, out int bit))
+                return new(null, (bit == 0) == direct, false);
+        }
+        return null;
+    }
+
+    /// <summary>Enforces recorded route gaps under the selected track order and the corresponding section-side order.</summary>
+    /// <param name="model">Macro model with station clocks and section orders.</param>
+    /// <param name="firstGroup">Choices of the first visit.</param>
+    /// <param name="secondGroup">Choices of the second visit.</param>
+    /// <param name="pairName">Visit pair identifier.</param>
+    /// <param name="variablePrefix">Station binding name prefix.</param>
+    /// <param name="orderBindings">Receives new free event-pair order variables.</param>
+    /// <param name="reserveRows">Checks the conditional-row budget.</param>
+    /// <param name="reserveOrder">Checks the integer budget.</param>
+    /// <param name="checkBudget">Checks remaining construction time.</param>
+    /// <param name="trackOrder">Physical order applying only to alternatives on the same track.</param>
+    /// <param name="fixedSectionOrders">Section-order bits eliminated during local model compilation.</param>
+    /// <returns>Counts of actual variables and conditional rows, and of pruned relations.</returns>
     private static CompactRelationBuildCounts AddCompactRouteHeadways(
         BasicMilpModel model,
         RequirementChoiceGroup firstGroup,
         RequirementChoiceGroup secondGroup,
         string pairName,
         string variablePrefix,
-        ICollection<PromotedMicroOrderVariableBinding> orderBindings,Action<int> reserveRows,Action reserveOrder,Action checkBudget)
+        ICollection<PromotedMicroOrderVariableBinding> orderBindings,Action<int> reserveRows,Action reserveOrder,Action checkBudget,
+        OrderLiteral? trackOrder, IReadOnlyDictionary<string,int>? fixedSectionOrders)
     {
         int constraintCount = 0;
         int orderVariableCount = 0;
@@ -418,6 +583,14 @@ internal static class StationMicroRepairModelAugmenter
 
                 GRBVar firstTime = ResolveEventTime(model, firstGroup, firstSide);
                 GRBVar secondTime = ResolveEventTime(model, secondGroup, secondSide);
+                double forwardLower = secondTime.LB - firstTime.UB;
+                double reverseLower = firstTime.LB - secondTime.UB;
+                double tolerance = TimetableTimePolicy.NumericToleranceSeconds;
+                bool anchored = firstTime.LB == firstTime.UB && secondTime.LB == secondTime.UB;
+                double pruningTolerance = anchored ? tolerance : 0;
+                bool? timeOrder = forwardLower > tolerance ? true : reverseLower > tolerance ? false : null;
+                OrderLiteral? sectionOrder = SectionOrder(model, firstGroup.Choices[0].Requirement,
+                    secondGroup.Choices[0].Requirement, firstSide, secondSide, fixedSectionOrders);
                 List<RouteRelation> activeRelations = [];
                 foreach (RouteChoiceGroup firstRoute in firstRoutes)
                 {
@@ -426,47 +599,92 @@ internal static class StationMicroRepairModelAugmenter
                     {
                         int? forward = FindHeadway(model.Instance, firstRoute.Route.RouteId, secondRoute.Route.RouteId);
                         int? reverse = FindHeadway(model.Instance, secondRoute.Route.RouteId, firstRoute.Route.RouteId);
-                        if (!forward.HasValue && !reverse.HasValue)
-                        {
-                            continue;
-                        }
-
-                        legacyOrderVariableCount += firstRoute.Choices.Count * secondRoute.Choices.Count;
+                        bool sameTrack = string.Equals(firstRoute.Route.TrackName, secondRoute.Route.TrackName,
+                            StringComparison.OrdinalIgnoreCase);
+                        // Same-track occupation already orders every event for a zero/zero pair;
+                        // a shared section can also order visits on different tracks.
+                        if (!forward.HasValue && !reverse.HasValue && sectionOrder is null) continue;
+                        if (forward.HasValue || reverse.HasValue)
+                            legacyOrderVariableCount += firstRoute.Choices.Count * secondRoute.Choices.Count;
                         int forwardBoundary = forward ?? 0;
                         int reverseBoundary = reverse ?? 0;
-                        if (secondTime.Get(GRB.DoubleAttr.LB) - firstTime.Get(GRB.DoubleAttr.UB) >= forwardBoundary ||
-                            firstTime.Get(GRB.DoubleAttr.LB) - secondTime.Get(GRB.DoubleAttr.UB) >= reverseBoundary)
+                        bool forwardSafe = forwardLower >= forwardBoundary - pruningTolerance;
+                        bool reverseSafe = reverseLower >= reverseBoundary - pruningTolerance;
+                        bool forced = sameTrack || sectionOrder is not null;
+                        if (!forced && (forwardSafe || reverseSafe))
                         {
                             boundPrunedRelationCount++;
                             continue;
                         }
-                        reserveRows(2);
-                        activeRelations.Add(new RouteRelation(firstRoute, secondRoute, forwardBoundary, reverseBoundary));
+                        bool includeForward = !forwardSafe && timeOrder != false;
+                        bool includeReverse = !reverseSafe && timeOrder != true;
+                        if (!includeForward && !includeReverse)
+                        {
+                            boundPrunedRelationCount++;
+                            continue;
+                        }
+                        reserveRows((includeForward ? 1 : 0) + (includeReverse ? 1 : 0));
+                        activeRelations.Add(new(firstRoute, secondRoute, forwardBoundary, reverseBoundary,
+                            includeForward, includeReverse));
                     }
                 }
 
-                if (activeRelations.Count == 0)
+                string eventName = $"{pairName}_{firstSide}_{secondSide}";
+                string linkName = $"{variablePrefix}_couple_{eventName}";
+                if (activeRelations.Count == 0 && sectionOrder is null) continue;
+
+                // A known temporal order or a shared section literal can stand in for the route
+                // Boolean exactly. Otherwise one Boolean selects the direction for this event pair.
+                OrderLiteral routeOrder;
+                if (timeOrder.HasValue) routeOrder = new(null, timeOrder.Value, false);
+                else if (sectionOrder is not null) routeOrder = sectionOrder;
+                else
                 {
-                    continue;
+                    reserveOrder();
+                    GRBVar variable = model.Model.AddVar(0, 1, 0, GRB.BINARY,
+                        $"{variablePrefix}_route_order_{eventName}");
+                    routeOrder = new(variable, false, false);
+                    orderBindings.Add(new(firstGroup.Choices[0].Requirement.StationName,
+                        firstGroup.RequirementId, secondGroup.RequirementId, PromotedMicroOrderKind.RouteHeadway,
+                        firstSide == "in" ? StationEventSide.Incoming : StationEventSide.Outgoing,
+                        secondSide == "in" ? StationEventSide.Incoming : StationEventSide.Outgoing, variable));
+                    orderVariableCount++;
                 }
 
-                string eventName = $"{pairName}_{firstSide}_{secondSide}";
-                reserveOrder();
-                GRBVar firstBeforeSecond = model.Model.AddVar(
-                    0.0,
-                    1.0,
-                    0.0,
-                    GRB.BINARY,
-                    $"{variablePrefix}_route_order_{eventName}");
-                orderBindings.Add(new(
-                    firstGroup.Choices[0].Requirement.StationName,
-                    firstGroup.RequirementId,
-                    secondGroup.RequirementId,
-                    PromotedMicroOrderKind.RouteHeadway,
-                    firstSide == "in" ? StationEventSide.Incoming : StationEventSide.Outgoing,
-                    secondSide == "in" ? StationEventSide.Incoming : StationEventSide.Outgoing,
-                    firstBeforeSecond));
-                orderVariableCount++;
+                if (timeOrder.HasValue && sectionOrder is not null &&
+                    (sectionOrder.Variable is not null || sectionOrder.Value != timeOrder.Value))
+                {
+                    reserveRows(1);
+                    model.Model.AddConstr(sectionOrder.Expression(), GRB.EQUAL, timeOrder.Value ? 1 : 0,
+                        linkName + "_section");
+                    constraintCount++;
+                }
+                // For strictly separated event windows the occupation disjunction already
+                // selects this direction whenever the two visits share a track.
+                if (!timeOrder.HasValue && trackOrder is not null)
+                {
+                    foreach (IGrouping<string,Choice> left in firstGroup.Choices
+                        .Where(choice => ResolveRoute(choice, firstSide) is not null)
+                        .GroupBy(choice => choice.Alternative.TrackName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        Choice[] right = secondGroup.Choices.Where(choice =>
+                            string.Equals(choice.Alternative.TrackName, left.Key, StringComparison.OrdinalIgnoreCase) &&
+                            ResolveRoute(choice, secondSide) is not null).ToArray();
+                        if (right.Length == 0) continue;
+                        if (routeOrder.Variable is null && trackOrder.Variable is null &&
+                            routeOrder.Value == trackOrder.Value) continue;
+                        GRBLinExpr bothTracks = new();
+                        foreach (Choice choice in left) bothTracks.AddTerm(1, choice.Variable);
+                        foreach (Choice choice in right) bothTracks.AddTerm(1, choice.Variable);
+                        // |u_route - u_track| <= 2 - W1 - W2, using unit coefficients only.
+                        reserveRows(2);
+                        model.Model.AddConstr(bothTracks + routeOrder.Expression() - trackOrder.Expression(),
+                            GRB.LESS_EQUAL, 2, linkName + "_track_a_" + left.Key);
+                        model.Model.AddConstr(bothTracks + trackOrder.Expression() - routeOrder.Expression(),
+                            GRB.LESS_EQUAL, 2, linkName + "_track_b_" + left.Key);
+                        constraintCount += 2;
+                    }
+                }
                 foreach (RouteRelation relation in activeRelations)
                 {
                     AddActivatedOrderDisjunction(
@@ -477,11 +695,12 @@ internal static class StationMicroRepairModelAugmenter
                         firstTime - secondTime,
                         firstTime.Get(GRB.DoubleAttr.LB) - secondTime.Get(GRB.DoubleAttr.UB),
                         relation.ReverseHeadwaySeconds,
-                        firstBeforeSecond,
+                        routeOrder,
                         relation.First.Choices,
                         relation.Second.Choices,
-                        $"{variablePrefix}_route_{eventName}_q{relation.First.Route.RouteId}_{relation.Second.Route.RouteId}");
-                    constraintCount += 2;
+                        $"{variablePrefix}_route_{eventName}_q{relation.First.Route.RouteId}_{relation.Second.Route.RouteId}",
+                        relation.IncludeForward, relation.IncludeReverse);
+                    constraintCount += (relation.IncludeForward ? 1 : 0) + (relation.IncludeReverse ? 1 : 0);
                 }
             }
         }
@@ -528,10 +747,10 @@ internal static class StationMicroRepairModelAugmenter
         GRBLinExpr reverseExpression,
         double reverseLowerBound,
         double reverseRightHandSide,
-        GRBVar firstBeforeSecond,
+        OrderLiteral firstBeforeSecond,
         IReadOnlyList<Choice> firstActivationChoices,
         IReadOnlyList<Choice> secondActivationChoices,
-        string constraintPrefix)
+        string constraintPrefix, bool includeForward=true, bool includeReverse=true)
     {
         double forwardRelaxation = SafeRelaxation(forwardRightHandSide, forwardLowerBound);
         double reverseRelaxation = SafeRelaxation(reverseRightHandSide, reverseLowerBound);
@@ -549,12 +768,12 @@ internal static class StationMicroRepairModelAugmenter
             relaxWhenOrderIsOne: true,
             firstActivationChoices,
             secondActivationChoices);
-        model.Model.AddConstr(
+        if (includeForward) model.Model.AddConstr(
             forwardExpression,
             GRB.GREATER_EQUAL,
             forwardRightHandSide,
             $"{constraintPrefix}_fwd");
-        model.Model.AddConstr(
+        if (includeReverse) model.Model.AddConstr(
             reverseExpression,
             GRB.GREATER_EQUAL,
             reverseRightHandSide,
@@ -564,7 +783,7 @@ internal static class StationMicroRepairModelAugmenter
     private static void AddActivationRelaxation(
         GRBLinExpr expression,
         double relaxation,
-        GRBVar orderVariable,
+        OrderLiteral orderVariable,
         bool relaxWhenOrderIsOne,
         IReadOnlyList<Choice> firstActivationChoices,
         IReadOnlyList<Choice> secondActivationChoices)
@@ -574,14 +793,18 @@ internal static class StationMicroRepairModelAugmenter
             return;
         }
 
-        if (relaxWhenOrderIsOne)
+        if (orderVariable.Variable is null)
         {
-            expression.AddTerm(relaxation, orderVariable);
+            if (orderVariable.Value == relaxWhenOrderIsOne) expression.AddConstant(relaxation);
+        }
+        else if (relaxWhenOrderIsOne != orderVariable.Complement)
+        {
+            expression.AddTerm(relaxation, orderVariable.Variable);
         }
         else
         {
             expression.AddConstant(relaxation);
-            expression.AddTerm(-relaxation, orderVariable);
+            expression.AddTerm(-relaxation, orderVariable.Variable);
         }
         expression.AddConstant(2.0 * relaxation);
         foreach (Choice choice in firstActivationChoices)
@@ -658,7 +881,8 @@ internal static class StationMicroRepairModelAugmenter
         RouteChoiceGroup First,
         RouteChoiceGroup Second,
         int ForwardHeadwaySeconds,
-        int ReverseHeadwaySeconds);
+        int ReverseHeadwaySeconds,
+        bool IncludeForward, bool IncludeReverse);
 
     private sealed record OccupationExpression(
         GRBLinExpr StartExpression,

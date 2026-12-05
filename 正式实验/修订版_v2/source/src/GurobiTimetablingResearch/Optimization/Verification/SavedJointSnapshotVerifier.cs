@@ -22,7 +22,7 @@ internal sealed record SavedJointSnapshotVerificationResult(
     bool FixedAssignmentValid,
     bool IdentityValid,
     bool SerializedFingerprintMatches,
-    string ReportPath);
+    string ReportPath, bool InsufficientTrackOrderEvidenceOnly);
 
 internal sealed record SavedStationEventIdentity(
     string StationName,
@@ -63,10 +63,12 @@ internal static class SavedJointSnapshotVerifier
             runningTimeSupplementRatio,
             stationEdges: savedStationEdges,
             endpointOccupationSeconds: endpointOccupationSeconds,remainingSeconds:remainingSeconds,serviceWindows:serviceWindows);
+        var fixedRequest = new MicroFeasibilitySlaveRequest(RemainingSeconds: remainingSeconds, FixedAssignments: assignments,
+            TrackOrders: snapshot.TrackOrders, RequireTrackEvidence: true);
         StationLevelMicroFeasibilitySlaveResult stationAnalysis =
-            CheckerMicroValidationFactory.CreateSlave(endpointOccupationSeconds).Solve(carrier.Model,new(RemainingSeconds:remainingSeconds,FixedAssignments:assignments));
+            CheckerMicroValidationFactory.CreateSlave(endpointOccupationSeconds).Solve(carrier.Model, fixedRequest);
         MicroFeasibilityReport independentMicro =
-            CheckerMicroValidationFactory.CreateChecker(endpointOccupationSeconds).Validate(carrier.Model,new(RemainingSeconds:remainingSeconds,FixedAssignments:assignments));
+            CheckerMicroValidationFactory.CreateChecker(endpointOccupationSeconds).Validate(carrier.Model, fixedRequest);
         VerifiedMicroAssignmentValidationReport fixedValidation =
             VerifiedMicroAssignmentValidator.Validate(
                 instance,
@@ -100,12 +102,17 @@ internal static class SavedJointSnapshotVerifier
             expectedAssignmentCount);
         passed = passed && (remainingSeconds is null || remainingSeconds()>0);
 
+        bool insufficientOnly = fixedValidation.Findings.Count > 0 &&
+            fixedValidation.Findings.All(f => f.Code == "insufficient_track_order_evidence") &&
+            carrier.Validation.Violations.Count == 0 && identity.IsValid && fingerprintMatches &&
+            assignments.Count == expectedAssignmentCount;
         string reportPath = Path.Combine(fullOutputDirectory, "saved_joint_readback_verification.json");
         object report = new
         {
             verificationKind = "fixed_saved_joint_snapshot_complete_readback",
             executedAt = DateTimeOffset.Now,
             passed,
+            decision = passed ? "passed" : insufficientOnly ? "insufficient_track_order_evidence" : "rejected",
             instance = instance.Meta,
             snapshotPath = fullSnapshotPath,
             snapshotSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(fullSnapshotPath))),
@@ -168,7 +175,7 @@ internal static class SavedJointSnapshotVerifier
             fixedValidation.IsValid,
             identity.IsValid,
             fingerprintMatches,
-            reportPath);
+            reportPath, insufficientOnly);
     }
 
     internal static SavedStationEventIdentity ParseStationEventKey(string key)

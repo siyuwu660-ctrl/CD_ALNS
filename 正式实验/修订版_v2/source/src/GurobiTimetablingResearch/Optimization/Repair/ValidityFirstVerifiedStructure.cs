@@ -262,6 +262,9 @@ internal static class ValidityFirstVerifiedStructureFixer
             stop => stop.StopId,
             StringComparer.OrdinalIgnoreCase);
 
+        var trackOrders = new TrackOrderIndex(snapshot.TrackOrders);
+        var routeSections = model.Instance.Routes.ToDictionary(route => route.RouteId, route => route.SectionName);
+        string? Section(int? route) => route.HasValue ? routeSections[route.Value] : null;
         foreach (PromotedMicroComponent component in verifiedAssignments)
         {
             IReadOnlyList<PromotedStationRequirement> requirements = component.Requirements;
@@ -283,19 +286,33 @@ internal static class ValidityFirstVerifiedStructureFixer
                     TrainStopRecord secondStop = ResolveStop(stopsById, second.RequirementId);
                     relationIndex++;
 
-                    if (first.IsStop && second.IsStop && string.Equals(
-                            firstAlternative.TrackName,
-                            secondAlternative.TrackName,
-                            StringComparison.OrdinalIgnoreCase))
+                    if (first.TrainIndex == second.TrainIndex) continue;
+                    bool sameTrack = string.Equals(firstAlternative.TrackName, secondAlternative.TrackName, StringComparison.OrdinalIgnoreCase);
+                    var left = ResolveOccupation(snapshot, firstStop, endpointOccupationSeconds);
+                    var right = ResolveOccupation(snapshot, secondStop, endpointOccupationSeconds);
+                    var order = StationVisitOrder.Resolve(sameTrack, left.StartSeconds, left.EndSeconds, right.StartSeconds, right.EndSeconds,
+                        StationVisitOrder.Section(snapshot.SectionPrecedenceByKey, first.TrainIndex, second.TrainIndex,
+                            Section(firstAlternative.IncomingRouteId), Section(secondAlternative.IncomingRouteId)),
+                        StationVisitOrder.Section(snapshot.SectionPrecedenceByKey, first.TrainIndex, second.TrainIndex,
+                            Section(firstAlternative.OutgoingRouteId), Section(secondAlternative.OutgoingRouteId)),
+                        trackOrders.Find(component.StationName, firstAlternative.TrackName, first.RequirementId, second.RequirementId));
+                    if (order.TrackOverlap && !order.Inconsistent && allowRetimingOfCurrentOrderViolations &&
+                        order.Track == SelectedRouteEventOrder.UnwitnessedTrackTie && Math.Abs(left.StartSeconds - right.StartSeconds) > ToleranceSeconds)
+                        order = order with { Track = left.StartSeconds < right.StartSeconds ? SelectedRouteEventOrder.FirstBeforeSecond : SelectedRouteEventOrder.SecondBeforeFirst };
+                    if (order.Track == SelectedRouteEventOrder.UnwitnessedTrackTie)
+                        throw new InvalidDataException($"Insufficient physical track order evidence: {first.RequirementId}, {second.RequirementId}.");
+                    if (order.Inconsistent)
+                        throw new InvalidOperationException($"Inconsistent track/section order: {first.RequirementId}, {second.RequirementId}.");
+                    if (sameTrack)
                     {
-                        AddFixedTrackOrder(
-                            model,
-                            snapshot,
-                            firstStop,
-                            secondStop,
-                            endpointOccupationSeconds,
-                            relationIndex,
-                            allowRetimingOfCurrentOrderViolations);
+                        AddFixedTrackOrder(model, snapshot, firstStop, secondStop, endpointOccupationSeconds,
+                            relationIndex, allowRetimingOfCurrentOrderViolations, order.Track);
+                        if (order.Track is SelectedRouteEventOrder.FirstBeforeSecond or SelectedRouteEventOrder.SecondBeforeFirst)
+                        {
+                            bool forward = order.Track == SelectedRouteEventOrder.FirstBeforeSecond;
+                            model.FixedPhysicalTrackOrders.Add(new(component.StationName, firstAlternative.TrackName,
+                                forward ? first.RequirementId : second.RequirementId, forward ? second.RequirementId : first.RequirementId));
+                        }
                         fixedTrackOrders++;
                     }
 
@@ -316,7 +333,7 @@ internal static class ValidityFirstVerifiedStructureFixer
                                     firstEvent,
                                     secondEvent,
                                     relationIndex,
-                                    allowRetimingOfCurrentOrderViolations))
+                                    allowRetimingOfCurrentOrderViolations, order.For(firstEvent.Side == "in", secondEvent.Side == "in")))
                             {
                                 fixedRouteOrders++;
                             }
@@ -326,6 +343,10 @@ internal static class ValidityFirstVerifiedStructureFixer
             }
         }
 
+        var physical = new TrackOrderIndex(model.FixedPhysicalTrackOrders.Distinct().ToArray());
+        int extensionIndex = 0;
+        foreach (var station in model.PhysicalStationExtensions)
+            station.BindFixedOrders(model, physical, $"stage3_fixed_track_{extensionIndex++}");
         model.Model.Update();
         return new ValidityFirstVerifiedStructureFixationResult(
             fixedStops,
@@ -361,19 +382,19 @@ internal static class ValidityFirstVerifiedStructureFixer
         TrainStopRecord second,
         int endpointOccupationSeconds,
         int relationIndex,
-        bool allowRetimingOfCurrentOrderViolations)
+        bool allowRetimingOfCurrentOrderViolations, SelectedRouteEventOrder trackOrder)
     {
         VerifiedOccupation firstOccupation = ResolveOccupation(snapshot, first, endpointOccupationSeconds);
         VerifiedOccupation secondOccupation = ResolveOccupation(snapshot, second, endpointOccupationSeconds);
         (GRBLinExpr firstStart, GRBLinExpr firstEnd) = BuildOccupationExpressions(
             model,
             first,
-            endpointOccupationSeconds);
+            endpointOccupationSeconds, snapshot.StopByStopId[first.StopId] != 0);
         (GRBLinExpr secondStart, GRBLinExpr secondEnd) = BuildOccupationExpressions(
             model,
             second,
-            endpointOccupationSeconds);
-        if (secondOccupation.StartSeconds + ToleranceSeconds >= firstOccupation.EndSeconds)
+            endpointOccupationSeconds, snapshot.StopByStopId[second.StopId] != 0);
+        if (trackOrder != SelectedRouteEventOrder.SecondBeforeFirst && secondOccupation.StartSeconds + ToleranceSeconds >= firstOccupation.EndSeconds)
         {
             model.Model.AddConstr(
                 secondStart - firstEnd,
@@ -423,14 +444,14 @@ internal static class ValidityFirstVerifiedStructureFixer
         VerifiedRouteEvent first,
         VerifiedRouteEvent second,
         int relationIndex,
-        bool allowRetimingOfCurrentOrderViolations)
+        bool allowRetimingOfCurrentOrderViolations, SelectedRouteEventOrder forcedOrder)
     {
         SelectedRouteEventHeadwayDecision decision = SelectedRouteEventHeadwayPolicy.Evaluate(
             first.RouteId,
             first.TimeSeconds,
             second.RouteId,
             second.TimeSeconds,
-            (leading, following) => FindHeadway(model.Instance, leading, following));
+            (leading, following) => FindHeadway(model.Instance, leading, following), forcedOrder);
         if (decision.Kind == SelectedRouteEventHeadwayDecisionKind.NoConstraint)
         {
             return false;
@@ -503,10 +524,15 @@ internal static class ValidityFirstVerifiedStructureFixer
     private static (GRBLinExpr Start, GRBLinExpr End) BuildOccupationExpressions(
         BasicMilpModel model,
         TrainStopRecord stop,
-        int endpointOccupationSeconds)
+        int endpointOccupationSeconds, bool isStop)
     {
         GRBVar arrival = model.ArrivalVars[stop.StopId];
         GRBVar departure = model.DepartureVars[stop.StopId];
+        if (!isStop)
+        {
+            GRBVar point = stop.StopRole == TrainStopRole.Origin ? departure : arrival;
+            return (point, point);
+        }
         return stop.StopRole switch
         {
             TrainStopRole.Origin => (departure - endpointOccupationSeconds, departure),
@@ -522,6 +548,11 @@ internal static class ValidityFirstVerifiedStructureFixer
     {
         double arrival = Read(snapshot.ArrivalSecondsByStopId, stop.StopId);
         double departure = Read(snapshot.DepartureSecondsByStopId, stop.StopId);
+        if (snapshot.StopByStopId[stop.StopId] == 0)
+        {
+            double point = stop.StopRole == TrainStopRole.Origin ? departure : arrival;
+            return new(point, point);
+        }
         return stop.StopRole switch
         {
             TrainStopRole.Origin => new VerifiedOccupation(

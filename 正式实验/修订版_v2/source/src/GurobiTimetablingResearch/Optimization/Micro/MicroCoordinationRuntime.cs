@@ -35,7 +35,7 @@ internal static class MicroCoordinationRuntime
     {
         string candidate = SnapshotFingerprint.Calculate(snapshot);
         string dataVersion = $"{sourceModel.Instance.Meta.InstanceName}:{sourceModel.Instance.Trains.Count}:{sourceModel.Instance.TrainStops.Count}";
-        string ruleVersion = $"strict-direction-time-v2;routes={sourceModel.Instance.Routes.Count};headways={sourceModel.Instance.RouteHeadwayRules.Count};endpoint={endpointOccupationSeconds}";
+        string ruleVersion = MicroWitnessCertificate.CurrentRuleVersion(sourceModel.Instance, endpointOccupationSeconds);
         List<MicroWitnessCertificate> certificates = [];
         foreach (IGrouping<string, VerifiedMicroAssignmentWitness> stationWitnesses in
                  (snapshot.VerifiedMicroAssignments ?? []).GroupBy(w => w.StationName, StringComparer.OrdinalIgnoreCase))

@@ -43,7 +43,11 @@ public sealed record MicroCertificateCondition(
     int? RequiredStopValue = null,
     string SourceRuleId = "",
     double LaterOffsetSeconds = 0.0,
-    double EarlierOffsetSeconds = 0.0);
+    double EarlierOffsetSeconds = 0.0,
+    string? TrackId = null,
+    StationEventSide? EarlierStartSide = null, double EarlierStartOffset = 0,
+    StationEventSide? LaterEndSide = null, double LaterEndOffset = 0,
+    bool HasIncidentOrder = false);
 
 public sealed record MicroWitnessCertificate(
     string CertificateId,
@@ -53,16 +57,54 @@ public sealed record MicroWitnessCertificate(
     string RuleVersion,
     int CheckerToleranceSeconds,
     IReadOnlyList<VerifiedMicroAssignmentWitness> Witnesses,
-    IReadOnlyList<MicroCertificateCondition> Conditions)
+    IReadOnlyList<MicroCertificateCondition> Conditions,
+    IReadOnlyDictionary<string, int>? SectionOrderGuards = null)
 {
     // Gurobi's continuous feasibility tolerance is sub-microsecond here.  This epsilon is
     // numerical hygiene only; no business-time relaxation is allowed.
-    private const double NumericalResidualToleranceSeconds = 1e-6;
+    private const double NumericalResidualToleranceSeconds = TimetableTimePolicy.NumericToleranceSeconds;
+
+    private const string RuleFamily = "physical-track-section-v4;";
+
+    /// <summary>Identify the current physical-order contract for an instance and its endpoint occupation policy.</summary>
+    /// <param name="instance">Original route and headway inventories.</param>
+    /// <param name="endpointSeconds">Stopping endpoint occupation in seconds.</param>
+    /// <returns>The required version for newly built or imported physical-order certificates.</returns>
+    internal static string CurrentRuleVersion(TimetablingInstance instance, int endpointSeconds) =>
+        $"{RuleFamily}routes={instance.Routes.Count};headways={instance.RouteHeadwayRules.Count};endpoint={endpointSeconds}";
+
+    /// <summary>Whether the certificate explicitly records the current order semantics and section decisions.</summary>
+    internal bool HasPhysicalOrderEvidence => RuleVersion?.StartsWith(RuleFamily, StringComparison.Ordinal) == true &&
+        SectionOrderGuards is not null;
+
+    /// <summary>Return stable section-order evidence for a pattern identity.</summary>
+    /// <returns>The sorted section key and bit pairs, including an empty string for a genuine empty guard set.</returns>
+    /// <exception cref="InvalidDataException">Legacy evidence has no physical order contract or guard collection.</exception>
+    internal string SectionGuardIdentity()
+    {
+        if (!HasPhysicalOrderEvidence)
+            throw new InvalidDataException($"Rebuild certificate '{CertificateId}' from its saved witnesses under the current C1 rules.");
+        return string.Join('\n', SectionOrderGuards!.OrderBy(item => item.Key, StringComparer.Ordinal)
+            .Select(item => $"section-order:{item.Key}={item.Value}"));
+    }
+
+    /// <summary>Returns the explicit physical orders fixed by this station certificate.</summary>
+    internal IEnumerable<TrackOrderWitness> TrackDecisions() => Conditions
+        .Where(condition => condition.Kind == MicroCertificateConditionKind.TrackOccupationOrder)
+        .Select(condition => new TrackOrderWitness(StationName, condition.TrackId!, condition.EarlierStopId!, condition.LaterStopId));
 
     public CertificateValidityOutcome Evaluate(MasterSolutionSnapshot snapshot)
     {
-        if (CheckerToleranceSeconds != 0)
+        if (CheckerToleranceSeconds != 0 || !HasPhysicalOrderEvidence)
             return CertificateValidityOutcome.OutsideCertifiedDomain;
+        foreach (var guard in SectionOrderGuards!)
+        {
+            if (!snapshot.SectionPrecedenceByKey.TryGetValue(guard.Key, out int bit))
+                return CertificateValidityOutcome.IncompleteSnapshot;
+            if (bit != guard.Value) return CertificateValidityOutcome.OutsideCertifiedDomain;
+        }
+        var trackOrders = new TrackOrderIndex(snapshot.TrackOrders);
+        if (trackOrders.Errors.Count != 0) return CertificateValidityOutcome.OutsideCertifiedDomain;
         foreach (MicroCertificateCondition condition in Conditions)
         {
             if (condition.Kind == MicroCertificateConditionKind.StopMode)
@@ -79,6 +121,23 @@ public sealed record MicroWitnessCertificate(
                 !TryReadEvent(snapshot, condition.EarlierStopId, condition.EarlierEvent.Value, out double earlier))
                 return CertificateValidityOutcome.IncompleteSnapshot;
 
+            if (condition.Kind == MicroCertificateConditionKind.TrackOccupationOrder)
+            {
+                if (condition.TrackId is null || condition.EarlierStartSide is null || condition.LaterEndSide is null)
+                    return CertificateValidityOutcome.IncompleteSnapshot;
+                var direction = trackOrders.Find(StationName, condition.TrackId, condition.EarlierStopId, condition.LaterStopId);
+                if (direction == SelectedRouteEventOrder.SecondBeforeFirst)
+                    return CertificateValidityOutcome.OutsideCertifiedDomain;
+                if (direction == SelectedRouteEventOrder.None && !condition.HasIncidentOrder)
+                {
+                    if (!TryReadEvent(snapshot, condition.EarlierStopId, condition.EarlierStartSide.Value, out double earlierStart) ||
+                        !TryReadEvent(snapshot, condition.LaterStopId, condition.LaterEndSide.Value, out double laterEnd))
+                        return CertificateValidityOutcome.IncompleteSnapshot;
+                    if (earlierStart + condition.EarlierStartOffset >= laterEnd + condition.LaterEndOffset - NumericalResidualToleranceSeconds &&
+                        later + condition.LaterOffsetSeconds >= earlier + condition.EarlierOffsetSeconds - NumericalResidualToleranceSeconds)
+                        return CertificateValidityOutcome.IncompleteSnapshot;
+                }
+            }
             if ((later + condition.LaterOffsetSeconds) -
                 (earlier + condition.EarlierOffsetSeconds) + NumericalResidualToleranceSeconds <
                 condition.MinimumDifferenceSeconds)
@@ -156,6 +215,10 @@ public static class MicroWitnessCertificateBuilder
                 witness.IsStop ? 1 : 0, $"stop_requirement:{stop.StopId}"));
         }
 
+        var trackOrders = new TrackOrderIndex(request.Snapshot.TrackOrders);
+        if (trackOrders.Errors.Count > 0) return new(false, trackOrders.Errors[0], null);
+        Dictionary<string, int> sectionGuards = new(StringComparer.OrdinalIgnoreCase);
+        var sections = request.Instance.Routes.ToDictionary(route => route.RouteId, route => route.SectionName);
         VerifiedMicroAssignmentWitness[] ordered = request.Witnesses
             .OrderBy(w => w.RequirementId, StringComparer.OrdinalIgnoreCase).ToArray();
         for (int i = 0; i < ordered.Length; i++)
@@ -163,19 +226,42 @@ public static class MicroWitnessCertificateBuilder
         {
             VerifiedMicroAssignmentWitness first = ordered[i];
             VerifiedMicroAssignmentWitness second = ordered[j];
-            AddTrackCondition(request, first, second, conditions);
+            if (first.TrainIndex == second.TrainIndex) continue;
+            SelectedRouteEventOrder Section(int? firstRoute, int? secondRoute)
+            {
+                if (firstRoute is null || secondRoute is null) return SelectedRouteEventOrder.None;
+                string section = sections[firstRoute.Value];
+                var direction = StationVisitOrder.Section(request.Snapshot.SectionPrecedenceByKey, first.TrainIndex, second.TrainIndex,
+                    section, sections[secondRoute.Value]);
+                if (direction != SelectedRouteEventOrder.None)
+                {
+                    string key = BasicMilpModelBuilder.BuildSectionPrecedenceKey(section, first.TrainIndex, second.TrainIndex);
+                    if (!request.Snapshot.SectionPrecedenceByKey.ContainsKey(key))
+                        key = BasicMilpModelBuilder.BuildSectionPrecedenceKey(section, second.TrainIndex, first.TrainIndex);
+                    sectionGuards[key] = request.Snapshot.SectionPrecedenceByKey[key];
+                }
+                return direction;
+            }
+            var order = AddTrackCondition(request, first, second, conditions, trackOrders,
+                Section(first.IncomingRouteId, second.IncomingRouteId), Section(first.OutgoingRouteId, second.OutgoingRouteId));
+            if (order.Track == SelectedRouteEventOrder.UnwitnessedTrackTie)
+                return new(false, $"Insufficient physical track order evidence at {station}: {first.RequirementId}, {second.RequirementId}", null);
+            if (order.TrackOverlap || order.Inconsistent) return new(false, $"Inconsistent occupation/section orders at {station}", null);
             foreach (StationEventSide firstSide in Enum.GetValues<StationEventSide>())
             foreach (StationEventSide secondSide in Enum.GetValues<StationEventSide>())
-                AddRouteCondition(request, first, second, firstSide, secondSide, conditions);
+                if (!AddRouteCondition(request, first, second, firstSide, secondSide, conditions,
+                    order.For(firstSide == StationEventSide.Incoming, secondSide == StationEventSide.Incoming)))
+                    return new(false, $"Selected route headway violated at {station}: {first.RequirementId}, {second.RequirementId}", null);
         }
 
         string fingerprint = request.Witnesses.Select(w => w.CandidateSnapshotFingerprint)
             .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? string.Empty;
-        string payload = string.Join("\n", conditions.OrderBy(c => c.ConditionId).Select(c => c.ToString()));
+        string payload = string.Join("\n", conditions.OrderBy(c => c.ConditionId).Select(c => c.ToString()).Concat(
+            sectionGuards.OrderBy(guard => guard.Key, StringComparer.Ordinal).Select(guard => $"{guard.Key}={guard.Value}")));
         string id = $"cert:{station}:{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload)))[..16].ToLowerInvariant()}";
         MicroWitnessCertificate certificate = new(
             id, station, fingerprint, request.DataVersion, request.RuleVersion,
-            request.CheckerToleranceSeconds, request.Witnesses.ToArray(), conditions);
+            request.CheckerToleranceSeconds, request.Witnesses.ToArray(), conditions, sectionGuards);
         CertificateValidityOutcome validity = certificate.Evaluate(request.Snapshot);
         return validity == CertificateValidityOutcome.Valid
             ? new(true, "complete validated whole-station certificate", certificate)
@@ -188,7 +274,7 @@ public static class MicroWitnessCertificateBuilder
         MicroWitnessCertificate certificate,
         MasterSolutionSnapshot snapshot)
     {
-        const double numericalResidualToleranceSeconds = 1e-6;
+        const double numericalResidualToleranceSeconds = TimetableTimePolicy.NumericToleranceSeconds;
         foreach (MicroCertificateCondition condition in certificate.Conditions)
         {
             if (condition.Kind == MicroCertificateConditionKind.StopMode)
@@ -222,14 +308,14 @@ public static class MicroWitnessCertificateBuilder
                 : source.DepartureSecondsByStopId).TryGetValue(stopId, out value);
     }
 
-    private static void AddTrackCondition(
+    private static StationVisitOrder AddTrackCondition(
         MicroWitnessCertificateBuildRequest request,
         VerifiedMicroAssignmentWitness left,
         VerifiedMicroAssignmentWitness right,
-        ICollection<MicroCertificateCondition> conditions)
+        ICollection<MicroCertificateCondition> conditions, TrackOrderIndex trackOrders, SelectedRouteEventOrder incoming, SelectedRouteEventOrder outgoing)
     {
         if (!string.Equals(left.TrackName, right.TrackName, StringComparison.OrdinalIgnoreCase))
-            return;
+            return new(SelectedRouteEventOrder.None, incoming, outgoing, false, false);
         (StationEventSide leftStartSide, double leftStartOffset, StationEventSide leftEndSide, double leftEndOffset) =
             ResolveOccupation(request.Instance, left, request.EndpointOccupationSeconds);
         (StationEventSide rightStartSide, double rightStartOffset, StationEventSide rightEndSide, double rightEndOffset) =
@@ -238,15 +324,10 @@ public static class MicroWitnessCertificateBuilder
         double rightStart = ReadEvent(request.Snapshot, right.RequirementId, rightStartSide) + rightStartOffset;
         double leftEnd = ReadEvent(request.Snapshot, left.RequirementId, leftEndSide) + leftEndOffset;
         double rightEnd = ReadEvent(request.Snapshot, right.RequirementId, rightEndSide) + rightEndOffset;
-        bool leftCanPrecede = rightStart - leftEnd + request.CheckerToleranceSeconds >= -TimetableTimePolicy.NumericToleranceSeconds;
-        bool rightCanPrecede = leftStart - rightEnd + request.CheckerToleranceSeconds >= -TimetableTimePolicy.NumericToleranceSeconds;
-        VerifiedMicroAssignmentWitness earlier = leftCanPrecede && !rightCanPrecede
-            ? left
-            : rightCanPrecede && !leftCanPrecede
-                ? right
-                : leftStart <= rightStart
-                    ? left
-                    : right;
+        var order = StationVisitOrder.Resolve(true, leftStart, leftEnd, rightStart, rightEnd, incoming, outgoing,
+            trackOrders.Find(left.StationName, left.TrackName, left.RequirementId, right.RequirementId));
+        if (order.TrackOverlap || order.Inconsistent || order.Track == SelectedRouteEventOrder.UnwitnessedTrackTie) return order;
+        VerifiedMicroAssignmentWitness earlier = order.Track == SelectedRouteEventOrder.SecondBeforeFirst ? right : left;
         VerifiedMicroAssignmentWitness later = ReferenceEquals(earlier, left) ? right : left;
         StationEventSide earlierEndSide = ReferenceEquals(earlier, left) ? leftEndSide : rightEndSide;
         double earlierEndOffset = ReferenceEquals(earlier, left) ? leftEndOffset : rightEndOffset;
@@ -256,60 +337,48 @@ public static class MicroWitnessCertificateBuilder
             $"track:{earlier.RequirementId}>{later.RequirementId}:{earlier.TrackName}",
             MicroCertificateConditionKind.TrackOccupationOrder,
             later.RequirementId, laterStartSide,
-            earlier.RequirementId, earlierEndSide, -request.CheckerToleranceSeconds, null,
-            $"track_nonoverlap:{earlier.TrackName}", laterStartOffset, earlierEndOffset));
+            earlier.RequirementId, earlierEndSide, 0, null,
+            $"track_nonoverlap:{earlier.TrackName}", laterStartOffset, earlierEndOffset, earlier.TrackName,
+            ReferenceEquals(earlier, left) ? leftStartSide : rightStartSide,
+            ReferenceEquals(earlier, left) ? leftStartOffset : rightStartOffset,
+            ReferenceEquals(later, left) ? leftEndSide : rightEndSide,
+            ReferenceEquals(later, left) ? leftEndOffset : rightEndOffset,
+            incoming != SelectedRouteEventOrder.None || outgoing != SelectedRouteEventOrder.None));
+        return order;
     }
 
-    private static void AddRouteCondition(
+    private static bool AddRouteCondition(
         MicroWitnessCertificateBuildRequest request,
         VerifiedMicroAssignmentWitness left,
         VerifiedMicroAssignmentWitness right,
         StationEventSide firstSide,
         StationEventSide secondSide,
-        ICollection<MicroCertificateCondition> conditions)
+        ICollection<MicroCertificateCondition> conditions, SelectedRouteEventOrder forcedOrder)
     {
         int? leftRoute = firstSide == StationEventSide.Incoming ? left.IncomingRouteId : left.OutgoingRouteId;
         int? rightRoute = secondSide == StationEventSide.Incoming ? right.IncomingRouteId : right.OutgoingRouteId;
         if (leftRoute is null || rightRoute is null)
-            return;
+            return true;
 
         double leftTime = ReadEvent(request.Snapshot, left.RequirementId, firstSide);
         double rightTime = ReadEvent(request.Snapshot, right.RequirementId, secondSide);
-        bool leftEarlier;
-        if (leftTime + request.CheckerToleranceSeconds + TimetableTimePolicy.NumericToleranceSeconds < rightTime)
-            leftEarlier = true;
-        else if (rightTime + request.CheckerToleranceSeconds + TimetableTimePolicy.NumericToleranceSeconds < leftTime)
-            leftEarlier = false;
-        else
-        {
-            bool forwardPermitsTie = !request.Instance.TryGetRouteHeadwayRule(
-                leftRoute.Value, rightRoute.Value, out RouteHeadwayRule? tieForward) ||
-                                     tieForward is null || tieForward.MinHeadwaySeconds <= request.CheckerToleranceSeconds;
-            bool reversePermitsTie = !request.Instance.TryGetRouteHeadwayRule(
-                rightRoute.Value, leftRoute.Value, out RouteHeadwayRule? tieReverse) ||
-                                     tieReverse is null || tieReverse.MinHeadwaySeconds <= request.CheckerToleranceSeconds;
-            if (!forwardPermitsTie && !reversePermitsTie) return;
-            leftEarlier = forwardPermitsTie;
-        }
-        VerifiedMicroAssignmentWitness earlier = leftEarlier ? left : right;
-        VerifiedMicroAssignmentWitness later = leftEarlier ? right : left;
-        int earlierRoute = leftEarlier ? leftRoute.Value : rightRoute.Value;
-        int laterRoute = leftEarlier ? rightRoute.Value : leftRoute.Value;
-        StationEventSide earlierSide = leftEarlier ? firstSide : secondSide;
-        StationEventSide laterSide = leftEarlier ? secondSide : firstSide;
-        bool hasForward = request.Instance.TryGetRouteHeadwayRule(earlierRoute, laterRoute, out RouteHeadwayRule? rule) && rule is not null;
-        bool hasReverse = request.Instance.TryGetRouteHeadwayRule(laterRoute, earlierRoute, out RouteHeadwayRule? reverseRule) && reverseRule is not null;
-        if (!hasForward && !hasReverse)
-            return;
-
+        int? Lookup(int leading, int following) =>
+            request.Instance.TryGetRouteHeadwayRule(leading, following, out var rule) ? rule!.MinHeadwaySeconds : null;
+        var decision = SelectedRouteEventHeadwayPolicy.Evaluate(leftRoute.Value, leftTime, rightRoute.Value, rightTime, Lookup, forcedOrder);
+        if (decision.Kind == SelectedRouteEventHeadwayDecisionKind.NoConstraint) return true;
+        if (decision.Kind == SelectedRouteEventHeadwayDecisionKind.Violated) return false;
+        bool direct = decision.FixedOrder == SelectedRouteEventOrder.FirstBeforeSecond;
+        var earlier = direct ? left : right;
+        var later = direct ? right : left;
+        var earlierSide = direct ? firstSide : secondSide;
+        var laterSide = direct ? secondSide : firstSide;
+        int earlierRoute = direct ? leftRoute.Value : rightRoute.Value;
+        int laterRoute = direct ? rightRoute.Value : leftRoute.Value;
         conditions.Add(new(
             $"route:{earlierSide}>{laterSide}:{earlier.RequirementId}>{later.RequirementId}:{earlierRoute}>{laterRoute}",
-            MicroCertificateConditionKind.RouteHeadway,
-            later.RequirementId, laterSide, earlier.RequirementId, earlierSide,
-            (rule?.MinHeadwaySeconds ?? 0) - request.CheckerToleranceSeconds, null,
-            hasForward
-                ? $"route_headway:{earlierRoute}>{laterRoute}"
-                : $"missing_order_preserved_against:{laterRoute}>{earlierRoute}"));
+            MicroCertificateConditionKind.RouteHeadway, later.RequirementId, laterSide, earlier.RequirementId, earlierSide,
+            decision.RequiredHeadwaySeconds, null, $"route_headway:{earlierRoute}>{laterRoute}:{decision.RuleBasis}"));
+        return true;
     }
 
     private static double ReadEvent(MasterSolutionSnapshot snapshot, string stopId, StationEventSide side) =>
@@ -321,6 +390,11 @@ public static class MicroWitnessCertificateBuilder
         ResolveOccupation(TimetablingInstance instance, VerifiedMicroAssignmentWitness witness, int endpointOccupationSeconds)
     {
         TrainStopRecord stop = instance.StopsById[witness.RequirementId];
+        if (!witness.IsStop)
+        {
+            StationEventSide point = stop.StopRole == TrainStopRole.Origin ? StationEventSide.Outgoing : StationEventSide.Incoming;
+            return (point, 0, point, 0);
+        }
         return stop.StopRole switch
         {
             TrainStopRole.Origin => (StationEventSide.Outgoing, -endpointOccupationSeconds,

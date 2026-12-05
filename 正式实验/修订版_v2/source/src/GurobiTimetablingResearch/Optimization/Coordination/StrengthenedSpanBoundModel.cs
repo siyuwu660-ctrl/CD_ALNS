@@ -45,7 +45,7 @@ internal static class StrengthenedSpanBoundModel
         }
         int oldRows=m.Model.NumConstrs;
         string prefix="bound_station_"+index;
-        var augmentation=StationMicroRepairModelAugmenter.Apply(m,req,StationEndpointOccupationPolicy.DefaultSeconds,variablePrefix:prefix,remaining:remaining,occupationOnlyForStops:false);
+        var augmentation=StationMicroRepairModelAugmenter.Apply(m,req,StationEndpointOccupationPolicy.DefaultSeconds,variablePrefix:prefix,remaining:remaining);
         m.Model.Update();
         foreach(var row in m.Model.GetConstrs().Skip(oldRows))
         {

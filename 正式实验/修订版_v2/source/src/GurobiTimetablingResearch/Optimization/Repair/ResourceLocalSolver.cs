@@ -20,7 +20,7 @@ internal static class ResourceLocalSolver
         void CheckBudget() { if(Left()<=0) throw new TimeoutException("Local resource construction deadline expired."); }
         try
         {
-        using var local=template.Build(snapshot,neighborhood,Left);var model=local.Model;var view=template.View(local);
+        using var local=template.Build(snapshot,neighborhood,Left);var model=local.Model;var view=template.View(local,out var fixedSectionOrders);
         Stages45Runner.Write(Path.GetDirectoryName(options.LogPath)!,Path.GetFileName(options.LogPath)+".projection.json",
             new { local.Audit,local.ConstantViolations });
         var instance=template.Instance;
@@ -42,7 +42,7 @@ internal static class ResourceLocalSolver
             }
             var augmentation=StationMicroRepairModelAugmenter.Apply(view,requirements,StationEndpointOccupationPolicy.DefaultSeconds,variablePrefix:prefix,remaining:Left,
                 maximumRows:options.BoundedAlnsConstruction?2_000_000-microRows:null,
-                maximumAlternatives:options.BoundedAlnsConstruction?200_000-microIntegers:null);
+                maximumAlternatives:options.BoundedAlnsConstruction?200_000-microIntegers:null,fixedSectionOrders:fixedSectionOrders);
             augmentations.Add(augmentation);
             CheckBudget();
             microRows+=augmentation.ConditionalConstraintCount;microIntegers+=augmentation.OrderVariableCount+augmentation.AlternativeCount;
@@ -55,11 +55,18 @@ internal static class ResourceLocalSolver
                     ??group.FirstOrDefault(c=>c.IsStop==(snapshot.StopByStopId[group.Key]==1))??group.First();
                 foreach(var choice in group) choice.Variable.Start=choice==chosen?1:0;
             }
+            var physicalStarts = new TrackOrderIndex(snapshot.TrackOrders);
             foreach(var order in augmentation.OrderBindings)
             {
                 double first=(order.FirstEventSide==StationEventSide.Incoming?snapshot.ArrivalSecondsByStopId:snapshot.DepartureSecondsByStopId)[order.FirstRequirementId]+order.FirstTimeOffsetSeconds;
                 double second=(order.SecondEventSide==StationEventSide.Incoming?snapshot.ArrivalSecondsByStopId:snapshot.DepartureSecondsByStopId)[order.SecondRequirementId]+order.SecondTimeOffsetSeconds;
-                order.Variable.Start=first<=second?1:0;
+                var chosen = SelectedRouteEventOrder.None;
+                if (saved?.TryGetValue(order.FirstRequirementId, out var left) == true &&
+                    saved.TryGetValue(order.SecondRequirementId, out var right) &&
+                    string.Equals(left.TrackName, right.TrackName, StringComparison.OrdinalIgnoreCase))
+                    chosen = physicalStarts.Find(station, left.TrackName, order.FirstRequirementId, order.SecondRequirementId);
+                order.Variable.Start = chosen == SelectedRouteEventOrder.None ? (first <= second ? 1 : 0) :
+                    (chosen == SelectedRouteEventOrder.FirstBeforeSecond ? 1 : 0);
             }
             model.Update();
             foreach(var row in model.GetConstrs().Where(r=>r.ConstrName.StartsWith(prefix+"_",StringComparison.Ordinal) &&
@@ -197,6 +204,10 @@ internal static class ResourceLocalSolver
             return new("UnknownResourceNumerics",null,null,built,solve.Elapsed.TotalSeconds,native,local.Audit,microRows,microIntegers,
                 polishSeconds,recoverySeconds,retried,numerical);
         }
+        var rebuiltStations = augmentations.SelectMany(a => a.ChoiceBindings).Select(choice => choice.StationName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        candidate = candidate with { TrackOrders = (snapshot.TrackOrders ?? []).Where(order => !rebuiltStations.Contains(order.StationId))
+            .Concat(augmentations.SelectMany(a => a.CaptureSelectedTrackOrders())).ToArray() };
         return new("UnverifiedResourceCandidate",candidate,slacks.Sum(s=>s.X),built,solve.Elapsed.TotalSeconds,native,
             local.Audit,microRows,microIntegers,polishSeconds,recoverySeconds,retried,numerical,
             augmentations.SelectMany(a=>a.CaptureSelectedAlternatives()).ToArray(),DiversityConstraint:diversity,

@@ -5,6 +5,12 @@ namespace GurobiTimetablingResearch.ReadOnlyValidation.Validation;
 
 public static class ResourceAssignmentValidator
 {
+    /// <summary>Check selected track domains, routes and physical occupancy in the saved timetable.</summary>
+    /// <param name="instance">Dataset supplying the original visits, routes and track choices.</param>
+    /// <param name="candidate">Saved timetable and selected witnesses.</param>
+    /// <param name="endpointOccupationSeconds">Endpoint occupation duration in seconds.</param>
+    /// <param name="tolerance">Legacy validation argument; physical comparisons use the common numerical tolerance.</param>
+    /// <returns>Each resource rule violated by the selected assignments.</returns>
     public static IReadOnlyList<ValidationFinding> Validate(
         TimetablingInstance instance,
         ReadOnlyCandidate candidate,
@@ -29,6 +35,13 @@ public static class ResourceAssignmentValidator
                     $"train={stop.TrainIndex}, station={stop.StationName}", $"train={witness.TrainIndex}, station={witness.StationName}", null,
                     "Data/JZ/列车.csv", "Witness train/station identity differs from the demand."));
 
+            double arrival = candidate.ArrivalSecondsByStopId[stop.StopId];
+            double departure = candidate.DepartureSecondsByStopId[stop.StopId];
+            if (Math.Abs(arrival - witness.ArrivalSeconds) > TimetableTimePolicy.NumericToleranceSeconds ||
+                Math.Abs(departure - witness.DepartureSeconds) > TimetableTimePolicy.NumericToleranceSeconds)
+                findings.Add(Finding("RESOURCE_WITNESS_TIME_IDENTITY", stop.StopId,
+                    "witness times match saved timetable", $"snapshot={arrival:R}/{departure:R}, witness={witness.ArrivalSeconds:R}/{witness.DepartureSeconds:R}",
+                    null, "saved timetable and resource witnesses", "Witness belongs to a different timetable."));
             int mode = candidate.StopByStopId.GetValueOrDefault(stop.StopId, -1);
             if ((mode == 1) != witness.IsStop)
                 findings.Add(Finding("RESOURCE_STOP_MODE_IDENTITY", stop.StopId, $"witness stop={mode == 1}", $"witness stop={witness.IsStop}", null,
@@ -72,10 +85,11 @@ public static class ResourceAssignmentValidator
             for (int first = 0; first < values.Length; first++)
             for (int second = first + 1; second < values.Length; second++)
             {
-                if (!string.Equals(values[first].TrackName, values[second].TrackName, StringComparison.OrdinalIgnoreCase)) continue;
-                (double start1, double end1) = Occupation(stops[values[first].RequirementId], values[first], endpointOccupationSeconds);
-                (double start2, double end2) = Occupation(stops[values[second].RequirementId], values[second], endpointOccupationSeconds);
-                if (start1 < end2 - tolerance && end1 > start2 + tolerance)
+                if (values[first].TrainIndex == values[second].TrainIndex ||
+                    !string.Equals(values[first].TrackName, values[second].TrackName, StringComparison.OrdinalIgnoreCase)) continue;
+                (double start1, double end1) = Occupation(stops[values[first].RequirementId], candidate, endpointOccupationSeconds);
+                (double start2, double end2) = Occupation(stops[values[second].RequirementId], candidate, endpointOccupationSeconds);
+                if (end1 > start2 + TimetableTimePolicy.NumericToleranceSeconds && end2 > start1 + TimetableTimePolicy.NumericToleranceSeconds)
                 {
                     double overlap = Math.Min(end1, end2) - Math.Max(start1, start2);
                     findings.Add(Finding("RESOURCE_TRACK_OCCUPATION", $"{values[first].RequirementId}|{values[second].RequirementId}",
@@ -144,12 +158,27 @@ public static class ResourceAssignmentValidator
         return domain;
     }
 
-    private static (double Start, double End) Occupation(TrainStopRecord stop, ReadOnlyWitness witness, int endpointSeconds) => stop.StopRole switch
+    /// <summary>Read a visit's occupation interval from the saved physical event times.</summary>
+    /// <param name="stop">Dataset visit and endpoint role.</param>
+    /// <param name="candidate">Complete timetable and stop decisions indexed by visit.</param>
+    /// <param name="endpointSeconds">Preparation or storage duration for a stopping endpoint.</param>
+    /// <returns>The closed interval in seconds; passing visits occupy an event point.</returns>
+    internal static (double Start, double End) Occupation(TrainStopRecord stop, ReadOnlyCandidate candidate, int endpointSeconds)
     {
-        TrainStopRole.Origin => (witness.DepartureSeconds - endpointSeconds, witness.DepartureSeconds),
-        TrainStopRole.Destination => (witness.ArrivalSeconds, witness.ArrivalSeconds + endpointSeconds),
-        _ => (witness.ArrivalSeconds, witness.DepartureSeconds)
-    };
+        double arrival = candidate.ArrivalSecondsByStopId[stop.StopId];
+        double departure = candidate.DepartureSecondsByStopId[stop.StopId];
+        if (candidate.StopByStopId[stop.StopId] == 0)
+        {
+            double passing = stop.StopRole == TrainStopRole.Origin ? departure : arrival;
+            return (passing, passing);
+        }
+        return stop.StopRole switch
+        {
+            TrainStopRole.Origin => (departure - endpointSeconds, departure),
+            TrainStopRole.Destination => (arrival, arrival + endpointSeconds),
+            _ => (arrival, departure)
+        };
+    }
 
     private static ValidationFinding Finding(string rule, string businessObject, string expected, string actual,
         double? violation, string source, string detail) =>

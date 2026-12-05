@@ -6,7 +6,7 @@ namespace GurobiTimetablingResearch.Optimization;
 
 public static class MasterSolutionSnapshotStore
 {
-    private const int CurrentFormatVersion = 5;
+    private const int CurrentFormatVersion = 6;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -38,7 +38,8 @@ public static class MasterSolutionSnapshotStore
             snapshot.SolutionRole,
             snapshot.BoundReport,
             snapshot.VerifiedMicroAssignments?.ToList(),
-            snapshot.ServiceObjective);
+            snapshot.ServiceObjective,
+            snapshot.TrackOrders?.ToList());
         File.WriteAllText(path, JsonSerializer.Serialize(envelope, JsonOptions));
     }
 
@@ -78,7 +79,7 @@ public static class MasterSolutionSnapshotStore
             envelope.SolutionRole,
             envelope.BoundReport,
             envelope.VerifiedMicroAssignments,
-            envelope.ServiceObjective);
+            envelope.ServiceObjective, envelope.TrackOrders);
     }
 
     /// <summary>
@@ -109,7 +110,7 @@ public static class MasterSolutionSnapshotStore
             payload.SolutionRole,
             payload.BoundReport,
             payload.VerifiedMicroAssignments,
-            payload.ServiceObjective);
+            payload.ServiceObjective, payload.TrackOrders);
     }
 
     private static MasterSolutionSnapshot CreateSnapshot(
@@ -125,7 +126,7 @@ public static class MasterSolutionSnapshotStore
         TimetableSolutionRole solutionRole,
         OptimizationBoundReport? boundReport,
         IReadOnlyList<VerifiedMicroAssignmentWitness>? witnesses,
-        ServiceObjectiveVector? serviceObjective) =>
+        ServiceObjectiveVector? serviceObjective, IReadOnlyList<TrackOrderWitness>? trackOrders) =>
         new(
             objectiveValue,
             new Dictionary<string, double>(arrivals, StringComparer.OrdinalIgnoreCase),
@@ -139,7 +140,7 @@ public static class MasterSolutionSnapshotStore
             solutionRole,
             boundReport,
             witnesses?.ToArray(),
-            serviceObjective);
+            serviceObjective, trackOrders);
 
     private sealed record SnapshotEnvelope(
         int FormatVersion,
@@ -156,7 +157,7 @@ public static class MasterSolutionSnapshotStore
         TimetableSolutionRole SolutionRole = TimetableSolutionRole.WorkingSolution,
         OptimizationBoundReport? BoundReport = null,
         List<VerifiedMicroAssignmentWitness>? VerifiedMicroAssignments = null,
-        ServiceObjectiveVector? ServiceObjective = null);
+        ServiceObjectiveVector? ServiceObjective = null, List<TrackOrderWitness>? TrackOrders = null);
 
     private sealed record SnapshotPayload(
         double ObjectiveValue,
@@ -171,5 +172,5 @@ public static class MasterSolutionSnapshotStore
         TimetableSolutionRole SolutionRole = TimetableSolutionRole.WorkingSolution,
         OptimizationBoundReport? BoundReport = null,
         List<VerifiedMicroAssignmentWitness>? VerifiedMicroAssignments = null,
-        ServiceObjectiveVector? ServiceObjective = null);
+        ServiceObjectiveVector? ServiceObjective = null, List<TrackOrderWitness>? TrackOrders = null);
 }

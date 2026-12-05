@@ -1178,7 +1178,7 @@ internal static partial class MicroStructureProofBindingRecoveryRunner
         $"{instance.Meta.InstanceName}:{instance.Trains.Count}:{instance.TrainStops.Count}";
 
     private static string RuleVersion(TimetablingInstance instance, int endpointSeconds) =>
-        $"routes={instance.Routes.Count};headways={instance.RouteHeadwayRules.Count};endpoint={endpointSeconds}";
+        MicroWitnessCertificate.CurrentRuleVersion(instance, endpointSeconds);
 
     private static string ExecutingCodeIdentity()
     {

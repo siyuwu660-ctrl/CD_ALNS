@@ -31,13 +31,15 @@ public static class Stages03Runner
         double Number(string prefix,double fallback)=>Value(prefix) is string text?double.Parse(text,CultureInfo.InvariantCulture):fallback;
         string dataset=Value("--dataset=") ?? throw new ArgumentException("Stages 0-3 requires explicit --dataset=path.");
         string output=Value("--stages-output=") ?? throw new ArgumentException("Stages 0-3 requires a new --stages-output=path.");
-        TimetablingInstance instance=new NormalizedDatasetLoader().Load(dataset);
-        if(Value("--stages-verify-saved-joint=") is string saved)
+        string? saved = Value("--stages-verify-saved-joint=");
+        var loader = new NormalizedDatasetLoader();
+        TimetablingInstance instance = saved is null ? loader.Load(dataset) : loader.LoadForSnapshotReplay(dataset);
+        if (saved is not null)
         {
             if(Directory.Exists(output)) throw new IOException("Verification output must be a new directory.");
             var verification=SavedJointSnapshotVerifier.Run(instance,saved,output,0.05,StationEndpointOccupationPolicy.DefaultSeconds);
             Console.WriteLine(JsonSerializer.Serialize(verification,Json));
-            return verification.Passed?0:2;
+            return verification.Passed ? 0 : verification.InsufficientTrackOrderEvidenceOnly ? 3 : 2;
         }
         IReadOnlyList<ServiceWindow>? windows=Value("--stages-service-policy=") is string policyPath
             ? JsonSerializer.Deserialize<List<ServiceWindow>>(File.ReadAllText(policyPath),Json) : null;

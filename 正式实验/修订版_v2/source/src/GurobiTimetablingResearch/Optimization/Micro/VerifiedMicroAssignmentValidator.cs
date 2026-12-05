@@ -77,6 +77,20 @@ internal static class VerifiedMicroAssignmentValidator
                 $"requirement='{extra.RequirementId}', station='{extra.StationName}', train={extra.TrainIndex}"));
         }
 
+        var trackOrders = new TrackOrderIndex(snapshot.TrackOrders);
+        foreach (string error in trackOrders.Errors) findings.Add(new("invalid_track_order_evidence", error));
+        foreach (var entry in snapshot.TrackOrders ?? [])
+        {
+            if (entry is null || string.IsNullOrEmpty(entry.LeadingStopId) || string.IsNullOrEmpty(entry.FollowingStopId)) continue;
+            if (!validated.TryGetValue(entry.LeadingStopId, out var leader) ||
+                !validated.TryGetValue(entry.FollowingStopId, out var follower) ||
+                leader.Witness.TrainIndex == follower.Witness.TrainIndex ||
+                !string.Equals(entry.StationId, leader.Witness.StationName, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(entry.StationId, follower.Witness.StationName, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(entry.TrackId, leader.Witness.TrackName, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(entry.TrackId, follower.Witness.TrackName, StringComparison.OrdinalIgnoreCase))
+                findings.Add(new("invalid_track_order_evidence", $"Track order outside the selected visits: {entry}"));
+        }
         int missingOrderedRoutePairs = 0;
         foreach (IGrouping<string, ValidatedChoice> station in validated.Values
                      .GroupBy(choice => choice.Requirement.StationName, StringComparer.OrdinalIgnoreCase))
@@ -88,18 +102,25 @@ internal static class VerifiedMicroAssignmentValidator
                 {
                     ValidatedChoice first = choices[firstIndex];
                     ValidatedChoice second = choices[secondIndex];
-                    if (                        string.Equals(first.Witness.TrackName, second.Witness.TrackName,
-                            StringComparison.OrdinalIgnoreCase) &&
-                        first.OccupationStartSeconds < second.OccupationEndSeconds - ToleranceSeconds &&
-                        first.OccupationEndSeconds > second.OccupationStartSeconds + ToleranceSeconds)
-                    {
-                        findings.Add(new VerifiedMicroAssignmentValidationFinding(
-                            "saved_track_occupation_overlap",
-                            $"station='{station.Key}', track='{first.Witness.TrackName}', " +
-                            $"first='{first.Requirement.StopId}'[{first.OccupationStartSeconds:F3},{first.OccupationEndSeconds:F3}], " +
-                            $"second='{second.Requirement.StopId}'[{second.OccupationStartSeconds:F3},{second.OccupationEndSeconds:F3}]"));
-                    }
+                    if (first.Requirement.TrainIndex == second.Requirement.TrainIndex) continue;
+                    var order = StationVisitOrder.Resolve(string.Equals(first.Witness.TrackName, second.Witness.TrackName, StringComparison.OrdinalIgnoreCase),
+                        first.OccupationStartSeconds, first.OccupationEndSeconds, second.OccupationStartSeconds, second.OccupationEndSeconds,
+                        StationVisitOrder.Section(snapshot.SectionPrecedenceByKey, first.Requirement.TrainIndex, second.Requirement.TrainIndex,
+                            first.Requirement.IncomingSectionName, second.Requirement.IncomingSectionName),
+                        StationVisitOrder.Section(snapshot.SectionPrecedenceByKey, first.Requirement.TrainIndex, second.Requirement.TrainIndex,
+                            first.Requirement.OutgoingSectionName, second.Requirement.OutgoingSectionName),
+                        trackOrders.Find(station.Key, first.Witness.TrackName, first.Requirement.StopId, second.Requirement.StopId));
+                    if (order.TrackOverlap || order.Inconsistent)
+                        findings.Add(new(order.TrackOverlap ? "saved_track_occupation_overlap" : "saved_track_section_order",
+                            $"station='{station.Key}', track='{first.Witness.TrackName}', first='{first.Requirement.StopId}', second='{second.Requirement.StopId}', trackOrder={order.Track}, incoming={order.Incoming}, outgoing={order.Outgoing}"));
 
+                    if (order.Track == SelectedRouteEventOrder.UnwitnessedTrackTie)
+                    {
+                        if (!order.TrackOverlap)
+                            findings.Add(new("insufficient_track_order_evidence",
+                                $"station='{station.Key}', track='{first.Witness.TrackName}', first='{first.Requirement.StopId}', second='{second.Requirement.StopId}': coincident visits have no physical order witness."));
+                        continue;
+                    }
                     foreach (SelectedEvent firstEvent in first.Events)
                     {
                         foreach (SelectedEvent secondEvent in second.Events)
@@ -109,7 +130,8 @@ internal static class VerifiedMicroAssignmentValidator
                                 firstEvent.TimeSeconds,
                                 secondEvent.RouteId,
                                 secondEvent.TimeSeconds,
-                                (leading, following) => FindHeadway(instance, leading, following));
+                                (leading, following) => FindHeadway(instance, leading, following),
+                                order.For(firstEvent.Side == "arrival", secondEvent.Side == "arrival"));
                             if (decision.RuleBasis.Contains("missing", StringComparison.Ordinal))
                             {
                                 missingOrderedRoutePairs++;
@@ -120,7 +142,7 @@ internal static class VerifiedMicroAssignmentValidator
                                     "saved_route_headway_violation",
                                     $"station='{station.Key}', first='{first.Requirement.StopId}'/{firstEvent.Side}/route{firstEvent.RouteId}@{firstEvent.TimeSeconds:F3}, " +
                                     $"second='{second.Requirement.StopId}'/{secondEvent.Side}/route{secondEvent.RouteId}@{secondEvent.TimeSeconds:F3}, " +
-                                    $"required={decision.RequiredHeadwaySeconds}, gap={decision.RealizedGapSeconds:F3}, basis={decision.RuleBasis}"));
+                                    $"required={decision.RequiredHeadwaySeconds}, gap={decision.RealizedGapSeconds:R}, basis={decision.RuleBasis}"));
                             }
                         }
                     }
@@ -211,12 +233,8 @@ internal static class VerifiedMicroAssignmentValidator
             return false;
         }
 
-        (double occupationStart, double occupationEnd) = requirement.StopRole switch
-        {
-            TrainStopRole.Origin => (departure - endpointOccupationSeconds, departure),
-            TrainStopRole.Destination => (arrival, arrival + endpointOccupationSeconds),
-            _ => (arrival, departure)
-        };
+        var occupation = StationEndpointOccupationPolicy.Resolve(requirement.StopRole, witness.IsStop,
+            arrival, departure, endpointOccupationSeconds, 0, 86400);
         List<SelectedEvent> events = [];
         if (incoming is not null)
         {
@@ -226,7 +244,7 @@ internal static class VerifiedMicroAssignmentValidator
         {
             events.Add(new SelectedEvent(outgoing.RouteId, departure, "departure"));
         }
-        choice = new ValidatedChoice(requirement, witness, occupationStart, occupationEnd, events);
+        choice = new ValidatedChoice(requirement, witness, occupation.StartSeconds, occupation.EndSeconds, events);
         return true;
     }
 

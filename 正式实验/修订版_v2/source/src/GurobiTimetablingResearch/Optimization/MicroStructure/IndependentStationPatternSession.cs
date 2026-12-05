@@ -559,7 +559,7 @@ internal sealed class IndependentStationPatternSession : IDisposable
                 witnesses.Where(witness => string.Equals(
                     witness.StationName, station, StringComparison.OrdinalIgnoreCase)).ToArray(),
                 $"{_instance.Meta.InstanceName}:{_instance.Trains.Count}:{_instance.TrainStops.Count}",
-                $"routes={_instance.Routes.Count};headways={_instance.RouteHeadwayRules.Count};endpoint={_endpointOccupationSeconds}",
+                MicroWitnessCertificate.CurrentRuleVersion(_instance, _endpointOccupationSeconds),
                 CheckerToleranceSeconds: 0, _endpointOccupationSeconds));
             if (!build.IsSupported || build.Certificate is null)
                 return new(false, status, IndependentStationPatternSolver.StatusName(status), _runtimeSeconds,

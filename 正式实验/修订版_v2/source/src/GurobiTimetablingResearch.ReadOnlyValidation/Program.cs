@@ -3,6 +3,8 @@ using GurobiTimetablingResearch.ReadOnlyValidation.Cli;
 
 try
 {
+    if (args.Contains("--verify-saved-joint", StringComparer.Ordinal))
+        return SavedJointValidationApplication.Run(args);
     ReadOnlyValidationOptions options = ReadOnlyValidationOptions.Parse(args);
     string command = "dotnet run --no-build -c Release --project src/GurobiTimetablingResearch.ReadOnlyValidation/GurobiTimetablingResearch.ReadOnlyValidation.csproj -- " +
                      string.Join(' ', args.Select(Quote));

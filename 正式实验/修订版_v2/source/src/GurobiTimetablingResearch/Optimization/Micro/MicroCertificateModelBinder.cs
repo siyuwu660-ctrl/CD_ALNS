@@ -15,6 +15,8 @@ public static class MicroCertificateModelBinder
         IReadOnlyList<MicroWitnessCertificate> retainedCertificates)
     {
         ArgumentNullException.ThrowIfNull(model);
+        if (retainedCertificates.Any(certificate => !certificate.HasPhysicalOrderEvidence))
+            throw new InvalidDataException("Rebuild retained certificates from their saved witnesses under the current physical order rules.");
         List<string> added = [];
         foreach (MicroWitnessCertificate certificate in retainedCertificates)
         foreach ((MicroCertificateCondition condition, int index) in certificate.Conditions.Select((value, i) => (value, i)))
@@ -36,6 +38,20 @@ public static class MicroCertificateModelBinder
             }
             added.Add(name);
         }
+        foreach (var certificate in retainedCertificates)
+        {
+            model.FixedPhysicalTrackOrders.AddRange(certificate.TrackDecisions());
+            foreach (var guard in certificate.SectionOrderGuards!)
+            {
+                string name = $"{BuildConstraintName(certificate.CertificateId, certificate.Conditions.Count)}_section_{guard.Key}";
+                model.Model.AddConstr(model.SectionPrecedenceVars[guard.Key], GRB.EQUAL, guard.Value, name);
+                added.Add(name);
+            }
+        }
+        var fixedOrders = new TrackOrderIndex(retainedCertificates.SelectMany(certificate => certificate.TrackDecisions()).Distinct().ToArray());
+        int extensionIndex = 0;
+        foreach (var station in model.PhysicalStationExtensions)
+            added.AddRange(station.BindFixedOrders(model, fixedOrders, $"micro_cert_track_{model.MicroCertificateConstraintIds.Count}_{extensionIndex++}"));
         model.Model.Update();
         foreach (string id in added) model.MicroCertificateConstraintIds.Add(id);
         foreach (string id in retainedCertificates.Select(c => c.CertificateId))

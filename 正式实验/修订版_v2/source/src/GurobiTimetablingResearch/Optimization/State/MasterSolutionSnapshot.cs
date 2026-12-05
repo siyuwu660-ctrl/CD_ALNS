@@ -18,7 +18,8 @@ public sealed record MasterSolutionSnapshot(
     TimetableSolutionRole SolutionRole = TimetableSolutionRole.WorkingSolution,
     OptimizationBoundReport? BoundReport = null,
     IReadOnlyList<VerifiedMicroAssignmentWitness>? VerifiedMicroAssignments = null,
-    ServiceObjectiveVector? ServiceObjective = null)
+    ServiceObjectiveVector? ServiceObjective = null,
+    IReadOnlyList<TrackOrderWitness>? TrackOrders = null)
 {
     public static MasterSolutionSnapshot Capture(
         BasicMilpModel model,
@@ -54,7 +55,8 @@ public sealed record MasterSolutionSnapshot(
             supplements,
             businessObjective,
             solutionRole,
-            boundReport);
+            boundReport, TrackOrders: model.PhysicalStationExtensions.SelectMany(station => station.CaptureSelectedTrackOrders())
+                .Concat(model.FixedPhysicalTrackOrders).Distinct().ToArray());
         return model.ServiceWindows.Windows.Count == 0 ? snapshot : snapshot with
         {
             ServiceObjective = ServiceBusinessObjectiveEvaluator.Calculate(model.Instance, snapshot, model.ServiceWindows)
@@ -125,9 +127,10 @@ public static class VerifiedMicroAssignmentMipStartApplier
 {
     public static VerifiedMicroAssignmentMipStartResult Apply(
         BasicMilpModel model,
-        IReadOnlyList<VerifiedMicroAssignmentWitness>? witnesses)
+        IReadOnlyList<VerifiedMicroAssignmentWitness>? witnesses, IReadOnlyList<TrackOrderWitness>? trackOrders = null)
     {
         ArgumentNullException.ThrowIfNull(model);
+        var trackIndex = new TrackOrderIndex(trackOrders);
         IReadOnlyList<VerifiedMicroAssignmentWitness> reliableWitnesses = witnesses ?? [];
         int matchedRequirements = 0;
         int startedVariables = 0;
@@ -175,7 +178,7 @@ public static class VerifiedMicroAssignmentMipStartApplier
                 !matchedIds.Contains(binding.SecondRequirementId) ||
                 !witnessById.TryGetValue(binding.FirstRequirementId, out VerifiedMicroAssignmentWitness? first) ||
                 !witnessById.TryGetValue(binding.SecondRequirementId, out VerifiedMicroAssignmentWitness? second) ||
-                !TryResolveOrderStart(model, binding, first, second, out double start))
+                !TryResolveOrderStart(trackIndex, binding, first, second, out double start))
                 continue;
             binding.Variable.Set(GRB.DoubleAttr.Start, start);
             startedOrders++;
@@ -199,19 +202,29 @@ public static class VerifiedMicroAssignmentMipStartApplier
         binding.OutgoingRouteId == witness.OutgoingRouteId;
 
     private static bool TryResolveOrderStart(
-        BasicMilpModel model,
+        TrackOrderIndex trackIndex,
         PromotedMicroOrderVariableBinding binding,
         VerifiedMicroAssignmentWitness first,
         VerifiedMicroAssignmentWitness second,
         out double start)
     {
         start = 0.0;
+        if (string.Equals(first.TrackName, second.TrackName, StringComparison.OrdinalIgnoreCase))
+        {
+            var saved = trackIndex.Find(first.StationName, first.TrackName, first.RequirementId, second.RequirementId);
+            if (saved != SelectedRouteEventOrder.None)
+            {
+                start = saved == SelectedRouteEventOrder.FirstBeforeSecond ? 1 : 0;
+                return true;
+            }
+        }
         if (!TryRead(first, binding.FirstEventSide, out double firstTime) ||
             !TryRead(second, binding.SecondEventSide, out double secondTime))
             return false;
         firstTime += binding.FirstTimeOffsetSeconds;
         secondTime += binding.SecondTimeOffsetSeconds;
-        start = firstTime <= secondTime ? 1.0 : 0.0;
+        if (Math.Abs(firstTime - secondTime) <= TimetableTimePolicy.NumericToleranceSeconds) return false;
+        start = firstTime < secondTime ? 1.0 : 0.0;
         return true;
     }
 
@@ -679,7 +692,7 @@ public static class MasterSolutionSnapshotApplier
             (eligibleWitnesses?.Count ?? 0);
         VerifiedMicroAssignmentMipStartResult micro = VerifiedMicroAssignmentMipStartApplier.Apply(
             model,
-            eligibleWitnesses);
+            eligibleWitnesses, snapshot.TrackOrders);
         VerifiedMicroAssignmentMipStartResult result = micro with
         {
             StartedStopProductVariableCount = startedProducts,

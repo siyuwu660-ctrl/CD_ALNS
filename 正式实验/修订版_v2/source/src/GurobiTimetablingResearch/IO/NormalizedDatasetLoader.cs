@@ -10,7 +10,7 @@ namespace GurobiTimetablingResearch.IO;
 /// 当前默认 JZ/JH 原始数据已经在仓库内被整理为统一字段口径，
 /// 因此这里的重点是把 CSV 映射为后续建模直接使用的标准对象。
 /// </summary>
-public sealed class NormalizedDatasetLoader
+public sealed partial class NormalizedDatasetLoader
 {
     private readonly SimpleCsvReader _csvReader = new();
 
@@ -19,7 +19,21 @@ public sealed class NormalizedDatasetLoader
     /// <returns>The normalized instance with times expressed in seconds.</returns>
     /// <exception cref="DirectoryNotFoundException">The input directory does not exist.</exception>
     /// <exception cref="InvalidDataException">A required field or an input rule is invalid.</exception>
-    public TimetablingInstance Load(string datasetDirectory)
+    public TimetablingInstance Load(string datasetDirectory) => LoadCore(datasetDirectory, replay: false);
+
+    /// <summary>Loads historical input for inspecting a saved assignment, including input excluded from fresh solves.</summary>
+    /// <param name="datasetDirectory">Directory containing the original normalized CSV tables.</param>
+    /// <returns>The original instance without a fresh-solve endpoint completeness gate.</returns>
+    public TimetablingInstance LoadForSnapshotReplay(string datasetDirectory) => LoadCore(datasetDirectory, replay: true);
+
+    // The read-only project links this parser but has no solver-preflight implementation.
+    static partial void ValidateSolverEndpointHeadways(TimetablingInstance instance);
+
+    /// <summary>Reads the original tables and applies solve-only preconditions to a fresh solver input.</summary>
+    /// <param name="datasetDirectory">Directory with normalized CSV files.</param>
+    /// <param name="replay">True to inspect the original saved-snapshot input.</param>
+    /// <returns>The normalized timetabling instance.</returns>
+    private TimetablingInstance LoadCore(string datasetDirectory, bool replay)
     {
         if (!Directory.Exists(datasetDirectory))
         {
@@ -47,7 +61,7 @@ public sealed class NormalizedDatasetLoader
         IReadOnlyList<StationOvertakingProfile> stationOvertakingProfiles =
             LoadStationOvertakingProfiles(datasetDirectory, stations, routes, stops);
 
-        return new TimetablingInstance(
+        TimetablingInstance instance = new(
             new InstanceMeta(instanceName, datasetDirectory, "second"),
             corridor,
             stations,
@@ -67,6 +81,8 @@ public sealed class NormalizedDatasetLoader
             benchmarkTrackRestrictions,
             normalDwellTimeRules,
             datasetDiagnostics);
+        if (!replay) ValidateSolverEndpointHeadways(instance);
+        return instance;
     }
 
     private IReadOnlyList<NormalDwellTimeRule> LoadNormalDwellTimeRules(string datasetDirectory)

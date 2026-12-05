@@ -203,7 +203,7 @@ internal static class MacroMicroFeedbackExecutionRunner
             macro,
             checkpoint.CurrentCandidatePath,
             $"{instance.Meta.InstanceName}:{instance.Trains.Count}:{instance.TrainStops.Count}",
-            $"routes={instance.Routes.Count};headways={instance.RouteHeadwayRules.Count};endpoint={checkpoint.EndpointOccupationSeconds}",
+            MicroWitnessCertificate.CurrentRuleVersion(instance, checkpoint.EndpointOccupationSeconds),
             typeof(MacroMicroFeedbackExecutionRunner).Assembly.ManifestModule.ModuleVersionId.ToString("D"),
             checkpoint.RunningTimeSupplementRatio,
             checkpoint.EndpointOccupationSeconds,

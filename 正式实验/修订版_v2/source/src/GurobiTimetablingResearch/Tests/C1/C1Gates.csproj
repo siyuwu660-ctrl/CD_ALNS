@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>GurobiTimetablingResearch.Tests</AssemblyName>
+    <EnableDefaultItems>false</EnableDefaultItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs"/>
+    <Reference Include="GurobiTimetablingResearch" HintPath="$(MainDllDir)/GurobiTimetablingResearch.dll"/>
+    <Reference Include="GurobiTimetablingResearch.ReadOnlyValidation" HintPath="$(ReadOnlyDllDir)/GurobiTimetablingResearch.ReadOnlyValidation.dll" Aliases="validation"/>
+    <Reference Include="gurobi100.netstandard20" HintPath="$(GurobiDllDir)/gurobi100.netstandard20.dll"/>
+    <None Include="$(ReadOnlyDllDir)/GurobiTimetablingResearch.ReadOnlyValidation.deps.json" Link="GurobiTimetablingResearch.ReadOnlyValidation.deps.json" CopyToOutputDirectory="PreserveNewest"/>
+    <None Include="$(ReadOnlyDllDir)/GurobiTimetablingResearch.ReadOnlyValidation.runtimeconfig.json" Link="GurobiTimetablingResearch.ReadOnlyValidation.runtimeconfig.json" CopyToOutputDirectory="PreserveNewest"/>
+    <None Include="$(GurobiDllDir)/gurobi100.dll" Link="gurobi100.dll" CopyToOutputDirectory="PreserveNewest"/>
+  </ItemGroup>
+</Project>

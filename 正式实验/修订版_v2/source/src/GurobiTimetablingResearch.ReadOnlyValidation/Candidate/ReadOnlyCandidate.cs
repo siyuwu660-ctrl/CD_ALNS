@@ -17,6 +17,9 @@ public sealed record ReadOnlyWitness(
     double DepartureSeconds,
     string VerificationScope);
 
+/// <summary>The selected leading and following visits on one physical station track.</summary>
+public sealed record ReadOnlyTrackOrder(string StationId, string TrackId, string LeadingStopId, string FollowingStopId);
+
 public sealed record ReadOnlyCandidate(
     double ObjectiveValue,
     IReadOnlyDictionary<string, double> ArrivalSecondsByStopId,
@@ -26,7 +29,8 @@ public sealed record ReadOnlyCandidate(
     IReadOnlyDictionary<string, int> StationEventPrecedenceByKey,
     IReadOnlyList<int> AdmittedTrainIndices,
     IReadOnlyDictionary<string, double> RunningTimeSupplementSecondsByKey,
-    IReadOnlyList<ReadOnlyWitness> Witnesses)
+    IReadOnlyList<ReadOnlyWitness> Witnesses,
+    IReadOnlyList<ReadOnlyTrackOrder>? TrackOrders = null)
 {
     public string ComputeCanonicalFingerprint()
     {

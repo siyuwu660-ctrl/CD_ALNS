@@ -99,14 +99,14 @@ internal static class MicroPatternTimeDomainRunner
         int discardedImpliedConflictCount = 0;
         StationPatternPool pool;
         if (File.Exists(Path.Combine(poolDirectory, "index.json")))
-            pool = StationPatternPool.Load(poolDirectory, instance.Meta.InstanceName, macroFingerprint);
+            pool = StationPatternPool.Load(poolDirectory, instance.Meta.InstanceName, macroFingerprint, bundle.RuleVersion);
         else
         {
-            pool = new StationPatternPool(poolDirectory, instance.Meta.InstanceName, macroFingerprint);
+            pool = new StationPatternPool(poolDirectory, instance.Meta.InstanceName, macroFingerprint, bundle.RuleVersion);
             if (File.Exists(Path.Combine(baselinePoolDirectory, "index.json")))
             {
                 StationPatternPool baselinePool = StationPatternPool.Load(
-                    baselinePoolDirectory, instance.Meta.InstanceName, macroFingerprint);
+                    baselinePoolDirectory, instance.Meta.InstanceName, macroFingerprint, bundle.RuleVersion);
                 foreach (StationPattern pattern in baselinePool.Patterns) pool.Add(pattern);
                 importedPatternCount = baselinePool.Count;
             }
@@ -118,7 +118,7 @@ internal static class MicroPatternTimeDomainRunner
             }
             pool.Save();
         }
-        StationPatternPool replayedPool = StationPatternPool.Load(poolDirectory, instance.Meta.InstanceName, macroFingerprint);
+        StationPatternPool replayedPool = StationPatternPool.Load(poolDirectory, instance.Meta.InstanceName, macroFingerprint, bundle.RuleVersion);
         if (replayedPool.Count != pool.Count) throw new InvalidDataException("Pattern-pool readback changed its count.");
         pool = replayedPool;
         HashSet<string> initialPatternIds = bundle.Patterns.Select(certificate => StationPattern.Create(certificate).PatternId)

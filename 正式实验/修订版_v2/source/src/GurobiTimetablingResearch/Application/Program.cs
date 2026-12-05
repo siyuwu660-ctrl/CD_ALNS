@@ -498,7 +498,16 @@ internal static class Program
         try
         {
             NormalizedDatasetLoader loader = new();
-            TimetablingInstance instance = loader.Load(datasetPath);
+            // These legacy commands take precedence over saved-snapshot verification below.
+            bool runBeforeReplay = macroMicroExecution.IsRequested || shouldRunMicroStructureSuite ||
+                shouldRunMicroPatternTimeDomain || shouldRunDynamicHotspotIntegrated ||
+                shouldRunMacroMicroFeedbackLoop || shouldResumeDirectMacroFeedback || shouldRunMicroExtendability ||
+                shouldRunProofBindingRecovery || !string.IsNullOrWhiteSpace(proofBindingResumeOutput) ||
+                !string.IsNullOrWhiteSpace(proofBindingRefreshOutput) ||
+                !string.IsNullOrWhiteSpace(microStructureRecoveryDiagnostic);
+            bool replayOnly = !runBeforeReplay && (!string.IsNullOrWhiteSpace(jointFeasibleBaselineCheckpoint) ||
+                (experimentModeRequest.Mode == ExperimentMode.MicroCheckOnly && !shouldBuildFullMacroRelationsOnly));
+            TimetablingInstance instance = replayOnly ? loader.LoadForSnapshotReplay(datasetPath) : loader.Load(datasetPath);
 
             Console.WriteLine($"Loaded instance '{instance.Meta.InstanceName}'.");
             Console.WriteLine($"Trains: {instance.Trains.Count}, Stops: {instance.TrainStops.Count}, Sections: {instance.Sections.Count}.");

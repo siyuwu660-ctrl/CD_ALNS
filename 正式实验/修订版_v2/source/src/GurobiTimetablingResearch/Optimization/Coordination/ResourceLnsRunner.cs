@@ -479,7 +479,7 @@ internal static class ResourceLnsRunner
                 {
                     if(OptimizationRemaining()<=0)throw new TimeoutException("Retiming certificate budget expired.");
                     var built=MicroWitnessCertificateBuilder.Build(new(instance,source,station.ToArray(),
-                        instance.Meta.InstanceName,"strict-global-retiming",0));
+                        instance.Meta.InstanceName,MicroWitnessCertificate.CurrentRuleVersion(instance, StationEndpointOccupationPolicy.DefaultSeconds),0));
                     if(!built.IsSupported || built.Certificate is null)
                         throw new InvalidDataException("Retiming certificate unsupported: "+built.Reason);
                     patterns.Add(built.Certificate);

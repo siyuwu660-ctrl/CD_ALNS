@@ -13,7 +13,8 @@ internal enum SelectedRouteEventOrder
 {
     None,
     FirstBeforeSecond,
-    SecondBeforeFirst
+    SecondBeforeFirst,
+    UnwitnessedTrackTie
 }
 
 internal sealed record SelectedRouteEventHeadwayDecision(
@@ -29,14 +30,34 @@ internal static class SelectedRouteEventHeadwayPolicy
 {
     private const double ToleranceSeconds = GurobiTimetablingResearch.Domain.TimetableTimePolicy.NumericToleranceSeconds;
 
+    /// <summary>Checks the selected ordered route pair using its recorded minimum and the numerical time tolerance.</summary>
+    /// <param name="firstRouteId">First selected route identifier.</param>
+    /// <param name="firstTimeSeconds">First event time in seconds.</param>
+    /// <param name="secondRouteId">Second selected route identifier.</param>
+    /// <param name="secondTimeSeconds">Second event time in seconds.</param>
+    /// <param name="findRecordedHeadway">Directed lookup returning null for an absent record.</param>
+    /// <param name="forcedOrder">Physical order from a track or a shared approach or departure section.</param>
+    /// <returns>The oriented gap, exact business minimum and comparison result.</returns>
     internal static SelectedRouteEventHeadwayDecision Evaluate(
         int firstRouteId,
         double firstTimeSeconds,
         int secondRouteId,
         double secondTimeSeconds,
-        Func<int, int, int?> findRecordedHeadway)
+        Func<int, int, int?> findRecordedHeadway,
+        SelectedRouteEventOrder forcedOrder = SelectedRouteEventOrder.None)
     {
         ArgumentNullException.ThrowIfNull(findRecordedHeadway);
+        double delta = secondTimeSeconds - firstTimeSeconds;
+        if (forcedOrder is SelectedRouteEventOrder.FirstBeforeSecond or SelectedRouteEventOrder.SecondBeforeFirst)
+        {
+            bool direct = forcedOrder == SelectedRouteEventOrder.FirstBeforeSecond;
+            int? recorded = direct ? findRecordedHeadway(firstRouteId, secondRouteId) : findRecordedHeadway(secondRouteId, firstRouteId);
+            return EvaluateKnownOrder(forcedOrder, direct ? delta : -delta, recorded,
+                recorded.HasValue ? "physical_order_recorded" : "physical_order_missing",
+                direct ? recorded : null, direct ? null : recorded);
+        }
+        if (forcedOrder == SelectedRouteEventOrder.UnwitnessedTrackTie)
+            throw new InvalidOperationException("Insufficient physical track order evidence for two coincident visits.");
         int? forward = findRecordedHeadway(firstRouteId, secondRouteId);
         int? reverse = findRecordedHeadway(secondRouteId, firstRouteId);
         if (!forward.HasValue && !reverse.HasValue)
@@ -51,7 +72,6 @@ internal static class SelectedRouteEventHeadwayPolicy
                 Math.Abs(secondTimeSeconds - firstTimeSeconds));
         }
 
-        double delta = secondTimeSeconds - firstTimeSeconds;
         if (delta > ToleranceSeconds)
         {
             return EvaluateKnownOrder(

@@ -160,10 +160,12 @@ internal static class DirectJointMipRunner
                 var assignments=augmentations.SelectMany(a=>a.CaptureSelectedAlternatives()).Select(a=>new VerifiedMicroAssignmentWitness(
                     a.StationName,a.RequirementId,a.TrainIndex,a.IsStop!.Value,a.TrackName,a.IncomingRouteId,a.OutgoingRouteId,
                     fingerprint,candidate.ArrivalSecondsByStopId[a.RequirementId],candidate.DepartureSecondsByStopId[a.RequirementId])).ToArray();
-                candidate = candidate with { VerifiedMicroAssignments = assignments };
+                candidate = candidate with { VerifiedMicroAssignments = assignments,
+                    TrackOrders = augmentations.SelectMany(a => a.CaptureSelectedTrackOrders()).ToArray() };
                 var candidateObjective = ServiceBusinessObjectiveEvaluator.Calculate(instance, candidate, policy);
                 if (!phaseCandidatesList.Any(entry => SnapshotFingerprint.Calculate(entry.Snapshot) == fingerprint &&
-                    entry.Snapshot.VerifiedMicroAssignments?.SequenceEqual(assignments) == true))
+                    entry.Snapshot.VerifiedMicroAssignments?.SequenceEqual(assignments) == true &&
+                    entry.Snapshot.TrackOrders?.SequenceEqual(candidate.TrackOrders!) == true))
                     phaseCandidatesList.Add((candidate, candidateObjective));
                 if (phaseCandidatesList.All(entry => !ResourceSpanObjectivePolicy.Better(entry.Objective, candidateObjective)))
                 {
@@ -206,7 +208,7 @@ internal static class DirectJointMipRunner
                     requirements.Add(StationLevelMicroFeasibilitySlave.BuildRequirementForMode(instance,train,stop,mode,0,0));
             }
             result.Add(StationMicroRepairModelAugmenter.Apply(model,requirements,StationEndpointOccupationPolicy.DefaultSeconds,variablePrefix:"direct_station_"+result.Count,
-                remaining:remaining,occupationOnlyForStops:false));
+                remaining:remaining));
         }
         return result;
     }

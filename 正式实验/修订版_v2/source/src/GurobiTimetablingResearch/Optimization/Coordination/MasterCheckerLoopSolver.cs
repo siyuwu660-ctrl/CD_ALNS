@@ -5959,9 +5959,11 @@ public sealed partial class MasterCheckerLoopSolver
                 }
 
                 MasterSolutionSnapshot trialSnapshot = MasterSolutionSnapshot.Capture(trialModel);
+                trialSnapshot = trialSnapshot with { TrackOrders = (trialSnapshot.TrackOrders ?? [])
+                    .Where(order => !order.StationId.Equals(target.StationName, StringComparison.OrdinalIgnoreCase))
+                    .Concat(augmentation.CaptureSelectedTrackOrders()).ToArray() };
                 StationLevelMicroFeasibilitySlaveResult focusedSlave = microSlave.Solve(
-                    trialModel,
-                    new MicroFeasibilitySlaveRequest(targetStationNames));
+                    trialModel, new MicroFeasibilitySlaveRequest(targetStationNames, TrackOrders: trialSnapshot.TrackOrders));
                 MicroFeasibilityReport trialReport = microChecker.Validate(trialModel);
                 StructuralRepairRetimingMetrics retiming = StructuralRepairRetimingMetrics.Calculate(
                     trialModel,

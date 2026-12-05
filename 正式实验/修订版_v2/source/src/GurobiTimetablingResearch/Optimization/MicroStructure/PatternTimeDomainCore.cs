@@ -23,6 +23,7 @@ internal sealed record StationPattern(
             $"station={certificate.StationName}",
             $"data={certificate.DataVersion}",
             $"rule={certificate.RuleVersion}",
+            certificate.SectionGuardIdentity(),
             $"tolerance={certificate.CheckerToleranceSeconds}",
             string.Join('|', certificate.Witnesses
                 .OrderBy(item => item.RequirementId, StringComparer.OrdinalIgnoreCase)
@@ -52,7 +53,11 @@ internal sealed record StationPattern(
         item.RequiredStopValue?.ToString(CultureInfo.InvariantCulture) ?? "-",
         item.SourceRuleId,
         item.LaterOffsetSeconds.ToString("R", CultureInfo.InvariantCulture),
-        item.EarlierOffsetSeconds.ToString("R", CultureInfo.InvariantCulture));
+        item.EarlierOffsetSeconds.ToString("R", CultureInfo.InvariantCulture),
+        item.TrackId ?? "-", item.EarlierStartSide?.ToString() ?? "-",
+        item.EarlierStartOffset.ToString("R", CultureInfo.InvariantCulture),
+        item.LaterEndSide?.ToString() ?? "-", item.LaterEndOffset.ToString("R", CultureInfo.InvariantCulture),
+        item.HasIncidentOrder);
 
     internal static string Hash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
@@ -65,7 +70,7 @@ internal sealed record StationPattern(
 /// </summary>
 internal sealed class StationPatternPool
 {
-    private const int FormatVersion = 1;
+    private const int FormatVersion = 2;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -74,15 +79,17 @@ internal sealed class StationPatternPool
     private readonly string _directory;
     private readonly Dictionary<string, StationPattern> _patterns = new(StringComparer.Ordinal);
 
-    internal StationPatternPool(string directory, string instanceName, string macroFingerprint)
+    internal StationPatternPool(string directory, string instanceName, string macroFingerprint, string ruleVersion)
     {
         _directory = Path.GetFullPath(directory);
         InstanceName = instanceName;
         MacroFingerprint = macroFingerprint;
+        RuleVersion = ruleVersion;
     }
 
     internal string InstanceName { get; }
     internal string MacroFingerprint { get; }
+    private string RuleVersion { get; }
     internal int Count => _patterns.Count;
     internal IReadOnlyList<StationPattern> Patterns => _patterns.Values
         .OrderBy(item => item.StationName, StringComparer.OrdinalIgnoreCase)
@@ -91,6 +98,9 @@ internal sealed class StationPatternPool
     internal bool Add(StationPattern pattern)
     {
         ArgumentNullException.ThrowIfNull(pattern);
+        if (!string.Equals(pattern.RuleVersion, RuleVersion, StringComparison.Ordinal) ||
+            !string.Equals(pattern.Certificate.RuleVersion, RuleVersion, StringComparison.Ordinal))
+            throw new InvalidDataException($"Rebuild station pattern '{pattern.PatternId}' under the current order rules.");
         StationPattern canonical = StationPattern.Create(pattern.Certificate);
         if (!string.Equals(canonical.PatternId, pattern.PatternId, StringComparison.Ordinal))
             throw new InvalidDataException($"Pattern identity mismatch for '{pattern.PatternId}'.");
@@ -112,24 +122,24 @@ internal sealed class StationPatternPool
             if (!File.Exists(path))
                 File.WriteAllText(path, JsonSerializer.Serialize(pattern, JsonOptions), new UTF8Encoding(false));
         }
-        PatternPoolIndex index = new(FormatVersion, InstanceName, MacroFingerprint,
+        PatternPoolIndex index = new(FormatVersion, InstanceName, MacroFingerprint, RuleVersion,
             Patterns.Select(item => new PatternPoolIndexItem(item.PatternId, item.StationName,
                 $"patterns/{item.PatternId}.json")).ToArray());
         File.WriteAllText(Path.Combine(_directory, "index.json"),
             JsonSerializer.Serialize(index, JsonOptions), new UTF8Encoding(false));
     }
 
-    internal static StationPatternPool Load(string directory, string instanceName, string macroFingerprint)
+    internal static StationPatternPool Load(string directory, string instanceName, string macroFingerprint, string ruleVersion)
     {
         directory = Path.GetFullPath(directory);
         PatternPoolIndex index = JsonSerializer.Deserialize<PatternPoolIndex>(
             File.ReadAllText(Path.Combine(directory, "index.json"), Encoding.UTF8), JsonOptions)
             ?? throw new InvalidDataException("Pattern-pool index is empty.");
-        if (index.FormatVersion != FormatVersion ||
+        if (index.FormatVersion != FormatVersion || !string.Equals(index.RuleVersion, ruleVersion, StringComparison.Ordinal) ||
             !string.Equals(index.InstanceName, instanceName, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(index.MacroFingerprint, macroFingerprint, StringComparison.Ordinal))
             throw new InvalidDataException("Pattern-pool identity does not match the requested baseline.");
-        StationPatternPool pool = new(directory, instanceName, macroFingerprint);
+        StationPatternPool pool = new(directory, instanceName, macroFingerprint, ruleVersion);
         foreach (PatternPoolIndexItem item in index.Patterns)
         {
             StationPattern pattern = JsonSerializer.Deserialize<StationPattern>(
@@ -158,6 +168,7 @@ internal sealed class StationPatternPool
         int FormatVersion,
         string InstanceName,
         string MacroFingerprint,
+        string RuleVersion,
         PatternPoolIndexItem[] Patterns);
     private sealed record PatternPoolIndexItem(string PatternId, string StationName, string RelativePath);
 }

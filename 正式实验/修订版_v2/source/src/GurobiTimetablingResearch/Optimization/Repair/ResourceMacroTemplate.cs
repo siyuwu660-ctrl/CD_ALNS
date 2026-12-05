@@ -92,11 +92,23 @@ internal sealed class ResourceMacroTemplate : IDisposable
     }
 
     // View has no separate ownership; ResourceCompiledModel disposes the native model/environment.
-    internal BasicMilpModel View(ResourceCompiledModel local)
+    /// <summary>Exposes retained variables and eliminated section-order bits for exact station augmentation.</summary>
+    /// <param name="local">Compiled local model owning the returned variable handles.</param>
+    /// <param name="fixedSectionOrders">Receives section-order values substituted out by compilation.</param>
+    /// <returns>A borrowed view sharing the local model's lifetime.</returns>
+    internal BasicMilpModel View(ResourceCompiledModel local, out IReadOnlyDictionary<string,int> fixedSectionOrders)
     {
         Dictionary<string,GRBVar> Map(IReadOnlyDictionary<string,GRBVar> original)=>original.ToDictionary(p=>p.Key,p=>local.Variables[p.Value.VarName],StringComparer.OrdinalIgnoreCase);
+        Dictionary<string,GRBVar> freeOrders = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string,int> eliminatedOrders = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, original) in source.SectionPrecedenceVars)
+        {
+            if (local.Variables.TryGetValue(original.VarName, out GRBVar? retained)) freeOrders.Add(key, retained);
+            else eliminatedOrders.Add(key, checked((int)Math.Round(local.Value(original.VarName))));
+        }
+        fixedSectionOrders = eliminatedOrders;
         return new(local.Environment,local.Model,Instance,Map(source.ArrivalVars),Map(source.DepartureVars),Map(source.StopVars),
-            [],new Dictionary<string,GRBVar>(),[],new Dictionary<string,GRBVar>()) { ServiceWindows=Policy };
+            source.SectionConflictCandidates,freeOrders,[],new Dictionary<string,GRBVar>()) { ServiceWindows=Policy };
     }
 
     internal IReadOnlyList<ResourceInvalidSupplement> InvalidSupplements(ResourceCompiledModel local)

@@ -85,12 +85,15 @@ internal sealed class StationLevelMicroFeasibilitySlave
         List<MicroConflictExplanation> allConflicts = new();
         List<MicroConflictExplanation> allRouteChoiceDiagnostics = new();
 
+        var trackIndex = new TrackOrderIndex(request?.TrackOrders);
+        var sectionOrders = model.SectionPrecedenceVars.ToDictionary(item => item.Key,
+            item => item.Value.X >= 0.5 ? 1 : 0, StringComparer.OrdinalIgnoreCase);
         foreach (IGrouping<string, StationMicroRequirement> stationGroup in groupedRequirements)
         {
             double remaining=request?.RemainingSeconds?.Invoke()??double.PositiveInfinity;
             if(remaining<=0) return new(false,stationResults,allConflicts,allRouteChoiceDiagnostics,MicroSolveStatus.Unknown);
             MicroSearchOptions? options=double.IsFinite(remaining)?new(250_000,TimeSpan.FromSeconds(Math.Min(5,remaining))):null;
-            StationLevelMicroSubproblemResult result = SolveStation(model.Instance, stationGroup.Key, stationGroup.ToList(),options,request?.FixedAssignments?.Where(w=>w.StationName.Equals(stationGroup.Key,StringComparison.OrdinalIgnoreCase)).ToArray(),request?.RemainingSeconds);
+            StationLevelMicroSubproblemResult result = SolveStation(model.Instance, sectionOrders, trackIndex, request?.RequireTrackEvidence == true, stationGroup.Key, stationGroup.ToList(),options,request?.FixedAssignments?.Where(w=>w.StationName.Equals(stationGroup.Key,StringComparison.OrdinalIgnoreCase)).ToArray(),request?.RemainingSeconds);
             stationResults.Add(result);
             allConflicts.AddRange(result.Conflicts);
             allRouteChoiceDiagnostics.AddRange(result.RouteChoiceDiagnostics);
@@ -117,7 +120,7 @@ internal sealed class StationLevelMicroFeasibilitySlave
 
     private StationLevelMicroSubproblemResult SolveStation(
         TimetablingInstance instance,
-        string stationName,
+        IReadOnlyDictionary<string, int> sectionOrders, TrackOrderIndex trackOrders, bool requireTrackEvidence, string stationName,
         IReadOnlyList<StationMicroRequirement> requirements,MicroSearchOptions? options=null,IReadOnlyList<VerifiedMicroAssignmentWitness>? fixedAssignments=null,Func<double>? remaining=null)
     {
         List<MicroConflictExplanation> conflicts = new();
@@ -195,7 +198,7 @@ internal sealed class StationLevelMicroFeasibilitySlave
                     occupation.EndSeconds,
                     requirement.IncomingRoutes,
                     requirement.OutgoingRoutes,
-                    requirement.FeasibleTracks);
+                    requirement.FeasibleTracks, sectionOrders, trackOrders, requireTrackEvidence);
             }).ToList(),
             (leadingRouteId, followingRouteId) =>
                 instance.TryGetRouteHeadwayRule(leadingRouteId, followingRouteId, out RouteHeadwayRule? rule) && rule is not null
@@ -859,7 +862,8 @@ internal sealed class StationLevelMicroFeasibilitySlave
 }
 
 public sealed record MicroFeasibilitySlaveRequest(
-    IReadOnlySet<string>? StationNames = null,Func<double>? RemainingSeconds=null,IReadOnlyList<VerifiedMicroAssignmentWitness>? FixedAssignments=null);
+    IReadOnlySet<string>? StationNames = null,Func<double>? RemainingSeconds=null,IReadOnlyList<VerifiedMicroAssignmentWitness>? FixedAssignments=null,
+    IReadOnlyList<TrackOrderWitness>? TrackOrders=null, bool RequireTrackEvidence=false);
 
 internal sealed record StationLevelMicroFeasibilitySlaveResult(
     bool IsFeasible,

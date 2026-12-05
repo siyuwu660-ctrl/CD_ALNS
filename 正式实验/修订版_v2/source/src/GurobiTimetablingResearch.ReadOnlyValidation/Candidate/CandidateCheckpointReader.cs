@@ -11,7 +11,7 @@ public static class CandidateCheckpointReader
     ["objectiveValue", "arrivalSecondsByStopId", "departureSecondsByStopId", "stopByStopId", "sectionPrecedenceByKey", "stationEventPrecedenceByKey", "admittedTrainIndices", "runningTimeSupplementSecondsByKey", "verifiedMicroAssignments"];
 
     private static readonly HashSet<string> AllowedSnapshot = new(
-    [.. RequiredSnapshot, "businessObjective", "solutionRole", "boundReport"], StringComparer.Ordinal);
+    [.. RequiredSnapshot, "businessObjective", "solutionRole", "boundReport", "trackOrders"], StringComparer.Ordinal);
 
     private static readonly string[] RequiredWitness =
     ["stationName", "requirementId", "trainIndex", "isStop", "trackName", "incomingRouteId", "outgoingRouteId", "candidateSnapshotFingerprint", "arrivalSeconds", "departureSeconds", "verificationScope"];
@@ -81,6 +81,35 @@ public static class CandidateCheckpointReader
         return new CandidateCheckpointDocument(canonicalPath, schema, instance, transition, declaredFingerprint, endpoint, source, ratio, candidate, findings, ignoredRoot);
     }
 
+    /// <summary>Read a versioned standalone joint solution from its original JSON bytes.</summary>
+    /// <param name="snapshotBytes">Bytes of the archived standalone candidate.</param>
+    /// <param name="instanceName">Expected original dataset identity.</param>
+    /// <returns>The parsed timetable and its original selected witnesses.</returns>
+    /// <exception cref="InvalidDataException">The snapshot schema, values or instance identity are invalid.</exception>
+    public static ReadOnlyCandidate ReadSavedJoint(ReadOnlyMemory<byte> snapshotBytes, string instanceName)
+    {
+        if (snapshotBytes.Span.StartsWith(System.Text.Encoding.UTF8.Preamble)) snapshotBytes = snapshotBytes[3..];
+        using JsonDocument document = JsonDocument.Parse(snapshotBytes);
+        JsonElement root = document.RootElement;
+        List<CandidateEvidenceFinding> findings = [];
+        if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Expected a standalone snapshot object.");
+        DetectDuplicateProperties(root, "$", findings);
+        if (ReadOptionalInt(root, "formatVersion", "$", findings) is not (>= 1 and <= 6) ||
+            !string.Equals(ReadOptionalString(root, "instanceName", "$", findings), instanceName, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Standalone snapshot format or dataset identity differs.");
+        foreach (string required in RequiredSnapshot)
+            if (!root.TryGetProperty(required, out _)) throw new InvalidDataException($"Missing snapshot field: {required}.");
+        foreach (JsonProperty property in root.EnumerateObject())
+            if (!AllowedSnapshot.Contains(property.Name) && property.Name is not ("formatVersion" or "instanceName" or "serviceObjective"))
+                throw new InvalidDataException($"Unsupported standalone snapshot field: {property.Name}.");
+        ReadOnlyCandidate? candidate = ParseCandidate(root, "$", findings);
+        if (candidate is null || findings.Count != 0)
+            throw new InvalidDataException($"Invalid standalone snapshot: {string.Join(" | ", findings.Select(f => f.Code + ": " + f.Message))}");
+        if (candidate.SectionPrecedenceByKey.Values.Concat(candidate.StationEventPrecedenceByKey.Values).Any(value => value is not (0 or 1)))
+            throw new InvalidDataException("A saved precedence value is not binary.");
+        return candidate;
+    }
+
     private static ReadOnlyCandidate? ParseCandidate(JsonElement snapshot, string location, List<CandidateEvidenceFinding> findings)
     {
         double? objective = ReadOptionalDouble(snapshot, "objectiveValue", location, findings);
@@ -96,7 +125,45 @@ public static class CandidateCheckpointReader
         {
             return null;
         }
-        return new ReadOnlyCandidate(objective.Value, arrivals, departures, stops, section, station, trains, supplements, witnesses);
+        return new ReadOnlyCandidate(objective.Value, arrivals, departures, stops, section, station, trains, supplements, witnesses,
+            ReadTrackOrders(snapshot, location, findings));
+    }
+
+    /// <summary>Read explicit physical track orders while preserving legacy snapshots with no order evidence.</summary>
+    /// <param name="snapshot">Embedded or standalone snapshot object.</param>
+    /// <param name="location">JSON path of the snapshot.</param>
+    /// <param name="findings">Receives malformed order fields without fabricating a direction.</param>
+    /// <returns>The directed visit pairs recorded by the producer.</returns>
+    private static List<ReadOnlyTrackOrder> ReadTrackOrders(JsonElement snapshot, string location,
+        ICollection<CandidateEvidenceFinding> findings)
+    {
+        List<ReadOnlyTrackOrder> result = [];
+        if (!snapshot.TryGetProperty("trackOrders", out JsonElement array) || array.ValueKind == JsonValueKind.Null)
+            return result;
+        string path = $"{location}.trackOrders";
+        if (array.ValueKind != JsonValueKind.Array)
+        {
+            findings.Add(new CandidateEvidenceFinding("ERROR", "INVALID_TRACK_ORDER_EVIDENCE", path, "Expected an array of track orders."));
+            return result;
+        }
+        string[] fields = ["stationId", "trackId", "leadingStopId", "followingStopId"];
+        int index = 0;
+        foreach (JsonElement item in array.EnumerateArray())
+        {
+            string itemLocation = $"{path}[{index++}]";
+            if (item.ValueKind != JsonValueKind.Object ||
+                fields.Any(name => !item.TryGetProperty(name, out var value) ||
+                    value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(value.GetString())) ||
+                item.EnumerateObject().Any(property => !fields.Contains(property.Name, StringComparer.Ordinal)))
+            {
+                findings.Add(new CandidateEvidenceFinding("ERROR", "INVALID_TRACK_ORDER_EVIDENCE", itemLocation,
+                    "Expected stationId, trackId, leadingStopId and followingStopId as nonempty strings."));
+                continue;
+            }
+            result.Add(new ReadOnlyTrackOrder(item.GetProperty("stationId").GetString()!, item.GetProperty("trackId").GetString()!,
+                item.GetProperty("leadingStopId").GetString()!, item.GetProperty("followingStopId").GetString()!));
+        }
+        return result;
     }
 
     private static List<ReadOnlyWitness>? ReadWitnesses(JsonElement snapshot, string location, List<CandidateEvidenceFinding> findings)

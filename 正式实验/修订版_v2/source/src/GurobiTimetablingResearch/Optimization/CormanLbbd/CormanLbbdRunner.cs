@@ -90,7 +90,8 @@ internal static class CormanLbbdRunner
             master.Model.Set(GRB.IntParam.Seed,options.Seed);
             master.Model.Set(GRB.DoubleParam.MIPGap,0);master.Model.Set(GRB.DoubleParam.MIPGapAbs,0);
             var knownCuts=new HashSet<string>(StringComparer.Ordinal);
-            var feasibleCache=new Dictionary<string,IReadOnlyList<VerifiedMicroAssignmentWitness>>(StringComparer.Ordinal);
+            var feasibleCache = new Dictionary<string,(IReadOnlyList<VerifiedMicroAssignmentWitness> Assignments,
+                IReadOnlyList<TrackOrderWitness> TrackOrders)>(StringComparer.Ordinal);
             string[] stations=instance.TrainStops.Select(s=>s.StationName).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToArray();
             for(round=1;round<=options.MaximumRounds;round++)
             {
@@ -129,7 +130,8 @@ internal static class CormanLbbdRunner
                     return Finish("UnknownMacroValidation","MasterCandidateRejected");
                 }
                 string fingerprint=SnapshotFingerprint.Calculate(snapshot);
-                int before=cuts;bool allFeasible=true;List<VerifiedMicroAssignmentWitness> witnesses=[];List<object> stationResults=[];
+                string sectionSignature=Hash(snapshot.SectionPrecedenceByKey.OrderBy(item=>item.Key,StringComparer.Ordinal));
+                int before=cuts;bool allFeasible=true;List<VerifiedMicroAssignmentWitness> witnesses=[];List<TrackOrderWitness> trackOrders=[];List<object> stationResults=[];
                 void RecordIteration(bool complete)=>File.AppendAllText(Path.Combine(output,"iterations.jsonl"),JsonSerializer.Serialize(new {
                     round,seconds=clock.Elapsed.TotalSeconds,masterStatus,masterOptimal,fingerprint,cutsAdded=cuts-before,cuts,
                     stationScanCompleted=complete,allStationsFeasible=complete && allFeasible,stationResults})+Environment.NewLine);
@@ -137,10 +139,11 @@ internal static class CormanLbbdRunner
                 {
                     if(Remaining()<=0)return Finish("UnknownBudget","TotalBudgetBeforeSubproblem");
                     var stopIds=instance.TrainStops.Where(s=>s.StationName.Equals(station,StringComparison.OrdinalIgnoreCase)).Select(s=>s.StopId).Order(StringComparer.Ordinal).ToArray();
-                    string cacheKey=Hash(new {station,events=stopIds.Select(id=>new {id,mode=snapshot.StopByStopId[id],a=snapshot.ArrivalSecondsByStopId[id],d=snapshot.DepartureSecondsByStopId[id]})});
+                    string cacheKey=Hash(new {station,sectionSignature,events=stopIds.Select(id=>new {id,mode=snapshot.StopByStopId[id],a=snapshot.ArrivalSecondsByStopId[id],d=snapshot.DepartureSecondsByStopId[id]})});
                     if(feasibleCache.TryGetValue(cacheKey,out var cached))
                     {
-                        witnesses.AddRange(cached.Select(w=>w with {CandidateSnapshotFingerprint=fingerprint}));
+                        witnesses.AddRange(cached.Assignments.Select(w=>w with {CandidateSnapshotFingerprint=fingerprint}));
+                        trackOrders.AddRange(cached.TrackOrders);
                         stationResults.Add(new {station,status="FeasibleCached",cuts=0});continue;
                     }
                     var subClock=Stopwatch.StartNew();bool Budget()=>Remaining()>0 && subClock.Elapsed.TotalSeconds<options.SubproblemSeconds;
@@ -153,7 +156,11 @@ internal static class CormanLbbdRunner
                                 certificateCompleted=statistics is not null,statistics},announce:false));
                     if(aggregation.Original.Status==CormanStatus.Feasible)
                     {
-                        var selected=sub.Witnesses(aggregation.Original,fingerprint);feasibleCache[cacheKey]=selected;witnesses.AddRange(selected);
+                        var selected = sub.Witnesses(aggregation.Original,fingerprint);
+                        var selectedOrders = sub.CaptureTrackOrders(aggregation.Original);
+                        feasibleCache[cacheKey] = (selected, selectedOrders);
+                        witnesses.AddRange(selected);
+                        trackOrders.AddRange(selectedOrders);
                     }
                     else
                     {
@@ -163,11 +170,11 @@ internal static class CormanLbbdRunner
                             var terms=aggregation.Cuts[i];var times=sub.Boundaries.ToDictionary(p=>p.Key,p=>p.Value.Lower);
                             if(CormanCutGenerator.Satisfied(terms,times))throw new InvalidOperationException("Certificate cut does not exclude the source candidate");
                             var namedTerms=terms.Select(t=>new {from=sub.Problem.Nodes[t.From],to=sub.Problem.Nodes[t.To],length=t.Length}).ToArray();
-                            string cutId=Hash(new {station,modes=sub.Modes.OrderBy(p=>p.Key,StringComparer.Ordinal),terms=namedTerms});
+                            string cutId=Hash(new {station,modes=sub.Modes.OrderBy(p=>p.Key,StringComparer.Ordinal),sections=sub.SectionOrders.OrderBy(p=>p.Key,StringComparer.Ordinal),terms=namedTerms});
                             if(!knownCuts.Add(cutId))continue;
-                            CormanMilpCuts.Add(master.Model,events,terms,"corman_"+(++cuts),sub.Modes,master.StopVars);
+                            CormanMilpCuts.Add(master.Model,events,terms,"corman_"+(++cuts),sub.Modes,master.StopVars,sub.SectionOrders,master.SectionPrecedenceVars);
                             File.AppendAllText(Path.Combine(output,"cuts.jsonl"),JsonSerializer.Serialize(new {
-                                round,station,cutId,sourceFingerprint=fingerprint,modeGuards=sub.Modes,terms=namedTerms,
+                                round,station,cutId,sourceFingerprint=fingerprint,modeGuards=sub.Modes,sectionOrderGuards=sub.SectionOrders,terms=namedTerms,
                                 proofKind=terms.Length==0?"CompleteUnsatWithoutTimeEscape":"Equation11PositiveCycleCover",
                                 graphHash=Hash(sub.Problem),cycles=aggregation.Proofs[i],aggregationIndex=i})+Environment.NewLine);
                         }
@@ -187,7 +194,7 @@ internal static class CormanLbbdRunner
                 if(allFeasible)
                 {
                     Progress("StrictJointVerification",new {assignments=witnesses.Count});
-                    var proof=Stages45JointVerifier.Verify(instance,snapshot,policy,Remaining,Math.Min(300,Remaining()),output,round,
+                    var proof=Stages45JointVerifier.Verify(instance,snapshot with { TrackOrders = trackOrders },policy,Remaining,Math.Min(300,Remaining()),output,round,
                         promotionSlots:0,preferredAssignments:witnesses);
                     if(!proof.JointFeasible || proof.Canonical is null || proof.Readback?.Passed!=true)
                         return Finish("UnknownJointVerification",proof.Status);

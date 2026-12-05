@@ -47,6 +47,11 @@ internal sealed record MicroPatternReconstructionBundle(
                 Witnesses = pattern.Witnesses.ToArray(),
                 Conditions = pattern.Conditions.ToArray()
             }).ToArray();
+        string currentVersion = MicroWitnessCertificate.CurrentRuleVersion(instance, endpointOccupationSeconds);
+        if (!string.Equals(ruleVersion, currentVersion, StringComparison.Ordinal) ||
+            ownedPatterns.Any(pattern => !pattern.HasPhysicalOrderEvidence ||
+                !string.Equals(pattern.RuleVersion, currentVersion, StringComparison.Ordinal)))
+            throw new InvalidDataException("Rebuild the pattern bundle from its saved witnesses under the current C1 rules.");
         string[] duplicateStations = ownedPatterns.GroupBy(
                 pattern => pattern.StationName, StringComparer.OrdinalIgnoreCase)
             .Where(group => group.Count() != 1).Select(group => group.Key).ToArray();
@@ -55,7 +60,7 @@ internal sealed record MicroPatternReconstructionBundle(
                 $"Pattern bundle contains duplicate station certificates: {string.Join('|', duplicateStations)}.");
         MicroPatternReconstructionBundleStore.ValidatePatternCandidateGroups(ownedPatterns, macroCandidate);
         return new(
-            1,
+            MicroPatternReconstructionBundleStore.FormatVersion,
             reconstructionLabel,
             true,
             DateTimeOffset.Now,
@@ -83,6 +88,7 @@ internal sealed record MicroPatternReconstructionBundle(
 
 internal static class MicroPatternReconstructionBundleStore
 {
+    internal const int FormatVersion = 2;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -109,8 +115,13 @@ internal static class MicroPatternReconstructionBundleStore
         BundlePayload payload = JsonSerializer.Deserialize<BundlePayload>(
             File.ReadAllText(Path.GetFullPath(path), Encoding.UTF8), JsonOptions)
             ?? throw new InvalidDataException("Micro pattern reconstruction bundle is empty or invalid.");
-        if (payload.FormatVersion != 1)
-            throw new InvalidDataException($"Unsupported Micro pattern bundle format {payload.FormatVersion}.");
+        if (payload.FormatVersion != FormatVersion)
+            throw new InvalidDataException($"Unsupported Micro pattern bundle format {payload.FormatVersion}; rebuild it from saved witnesses.");
+        string currentVersion = MicroWitnessCertificate.CurrentRuleVersion(instance, payload.EndpointOccupationSeconds);
+        if (!string.Equals(payload.RuleVersion, currentVersion, StringComparison.Ordinal) ||
+            payload.Patterns.Any(pattern => pattern.SectionOrderGuards is null ||
+                !string.Equals(pattern.RuleVersion, currentVersion, StringComparison.Ordinal)))
+            throw new InvalidDataException("Pattern bundle lacks the current physical order evidence; rebuild it from saved witnesses.");
         if (!string.Equals(payload.InstanceName, instance.Meta.InstanceName, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException(
                 $"Pattern bundle instance '{payload.InstanceName}' does not match '{instance.Meta.InstanceName}'.");
@@ -170,7 +181,8 @@ internal static class MicroPatternReconstructionBundleStore
                 ArrivalSecondsByStopId = arrivals,
                 DepartureSecondsByStopId = departures,
                 StopByStopId = stops,
-                VerifiedMicroAssignments = group.SelectMany(pattern => pattern.Witnesses).ToArray()
+                VerifiedMicroAssignments = group.SelectMany(pattern => pattern.Witnesses).ToArray(),
+                TrackOrders = group.SelectMany(pattern => pattern.TrackDecisions()).Distinct().ToArray()
             };
             string replayedFingerprint = SnapshotFingerprint.Calculate(replayed);
             if (!string.Equals(group.Key, replayedFingerprint, StringComparison.Ordinal))
@@ -223,7 +235,8 @@ internal static class MicroPatternReconstructionBundleStore
                 ArrivalSecondsByStopId = arrivals,
                 DepartureSecondsByStopId = departures,
                 StopByStopId = stops,
-                VerifiedMicroAssignments = witnesses
+                VerifiedMicroAssignments = witnesses,
+                TrackOrders = group.SelectMany(pattern => pattern.TrackDecisions()).Distinct().ToArray()
             };
             foreach (MicroWitnessCertificate pattern in group)
                 if (pattern.Evaluate(replayed) != CertificateValidityOutcome.Valid)
@@ -268,7 +281,8 @@ internal static class MicroPatternReconstructionBundleStore
             pattern.RuleVersion,
             pattern.CheckerToleranceSeconds,
             pattern.Witnesses.ToArray(),
-            pattern.Conditions.ToArray())).ToArray());
+            pattern.Conditions.ToArray(),
+            pattern.SectionOrderGuards)).ToArray());
 
     private static MicroPatternReconstructionBundle FromPayload(BundlePayload payload) => new(
         payload.FormatVersion,
@@ -294,7 +308,8 @@ internal static class MicroPatternReconstructionBundleStore
             pattern.RuleVersion,
             pattern.CheckerToleranceSeconds,
             pattern.Witnesses,
-            pattern.Conditions)).ToArray());
+            pattern.Conditions,
+            pattern.SectionOrderGuards)).ToArray());
 
     private sealed record BundlePayload(
         int FormatVersion,
@@ -322,5 +337,6 @@ internal static class MicroPatternReconstructionBundleStore
         string RuleVersion,
         int CheckerToleranceSeconds,
         VerifiedMicroAssignmentWitness[] Witnesses,
-        MicroCertificateCondition[] Conditions);
+        MicroCertificateCondition[] Conditions,
+        IReadOnlyDictionary<string, int>? SectionOrderGuards);
 }

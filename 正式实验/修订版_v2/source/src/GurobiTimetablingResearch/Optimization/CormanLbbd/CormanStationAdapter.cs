@@ -6,8 +6,31 @@ internal sealed record CormanEventBinding(string StopId,TimetableEventSide Side)
 internal sealed record CormanRouteChoice(int Variable,StationMicroRequirement Requirement,RouteRecord? Incoming,RouteRecord? Outgoing,string Track);
 internal sealed record CormanStationProblem(string Station,CormanProblem Problem,
     IReadOnlyDictionary<int,CormanEventBinding> Events,IReadOnlyDictionary<int,CormanBoundary> Boundaries,
-    IReadOnlyDictionary<string,int> Modes,IReadOnlyList<CormanRouteChoice> Choices)
+    IReadOnlyDictionary<string,int> Modes,IReadOnlyDictionary<string,int> SectionOrders,IReadOnlyList<CormanRouteChoice> Choices,
+    IReadOnlyDictionary<(string First,string Second),int> OccupationOrders)
 {
+    /// <summary>Captures the true physical direction selected by the SMT solution for each occupied common track.</summary>
+    /// <param name="result">Feasible complete Boolean assignment for this station graph.</param>
+    /// <returns>One directed witness for each distinct-train pair actually using the same track.</returns>
+    /// <exception cref="InvalidOperationException">The SMT result does not provide a feasible solution.</exception>
+    internal IReadOnlyList<TrackOrderWitness> CaptureTrackOrders(CormanSmtResult result)
+    {
+        if (result.Status != CormanStatus.Feasible) throw new InvalidOperationException("No feasible station order assignment.");
+        var chosen = Choices.Where(choice => result.Assignment[choice.Variable] > 0)
+            .ToDictionary(choice => choice.Requirement.StopId, StringComparer.OrdinalIgnoreCase);
+        List<TrackOrderWitness> witnesses = [];
+        foreach (var (visits, variable) in OccupationOrders)
+        {
+            var first = chosen[visits.First];
+            var second = chosen[visits.Second];
+            if (!string.Equals(first.Track, second.Track, StringComparison.OrdinalIgnoreCase)) continue;
+            bool firstLeads = result.Assignment[variable] > 0;
+            witnesses.Add(new(Station, first.Track, firstLeads ? visits.First : visits.Second,
+                firstLeads ? visits.Second : visits.First));
+        }
+        return witnesses;
+    }
+
     internal IReadOnlyList<VerifiedMicroAssignmentWitness> Witnesses(CormanSmtResult result,string fingerprint)
     {
         if(result.Status!=CormanStatus.Feasible)throw new InvalidOperationException("No complete station selection");
@@ -31,6 +54,8 @@ internal static class CormanStationAdapter
         var builder=new CormanProblemBuilder();Dictionary<int,CormanEventBinding> events=[];
         Dictionary<int,CormanBoundary> boundaries=[];Dictionary<string,int> modes=new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string,(int Arrival,int Departure)> nodeByStop=new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string,int> sectionGuards=new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<(string First,string Second),int> occupationOrders=[];
         List<CormanRouteChoice> choices=[];int arcCount=0;
         foreach(var train in instance.Trains.OrderBy(t=>t.TrainIndex))
             foreach(var stop in train.OrderedStops.Where(s=>s.StationName.Equals(station,StringComparison.OrdinalIgnoreCase)))
@@ -62,15 +87,36 @@ internal static class CormanStationAdapter
             if((j&31)==0)CheckBudget();var a=choices[i];var b=choices[j];
             if(a.Requirement.TrainIndex==b.Requirement.TrainIndex)continue;
             int[] guards=[a.Variable,b.Variable];
+            int? trackOrder=null;
             if(a.Track.Equals(b.Track,StringComparison.OrdinalIgnoreCase))
             {
+                var visitPair=(a.Requirement.StopId,b.Requirement.StopId);
+                if(!occupationOrders.TryGetValue(visitPair,out int order))
+                    occupationOrders.Add(visitPair,order=builder.Boolean());
+                trackOrder=order;
                 var aa=Occupation(a.Requirement);var bb=Occupation(b.Requirement);
                 Order(aa.EndNode,bb.StartNode,aa.EndOffset-bb.StartOffset,
-                    bb.EndNode,aa.StartNode,bb.EndOffset-aa.StartOffset,guards);
+                    bb.EndNode,aa.StartNode,bb.EndOffset-aa.StartOffset,guards,order);
             }
-            foreach(var ae in RouteEvents(a))foreach(var be in RouteEvents(b))Headway(ae.Node,ae.Route,be.Node,be.Route,guards);
+            foreach(var ae in RouteEvents(a))foreach(var be in RouteEvents(b))
+            {
+                bool? sectionFirst=null;
+                if(ae.Side==be.Side && string.Equals(ae.Route.SectionName,be.Route.SectionName,StringComparison.OrdinalIgnoreCase))
+                    sectionFirst=FirstInSection(ae.Route.SectionName,a.Requirement.TrainIndex,b.Requirement.TrainIndex);
+                int forward=HeadwayValue(ae.Route.RouteId,be.Route.RouteId);
+                int reverse=HeadwayValue(be.Route.RouteId,ae.Route.RouteId);
+                if(sectionFirst.HasValue)
+                {
+                    if(trackOrder.HasValue)
+                        builder.Clause(-a.Variable,-b.Variable,sectionFirst.Value?trackOrder.Value:-trackOrder.Value);
+                    if(sectionFirst.Value) Arc(ae.Node,be.Node,forward,guards);
+                    else Arc(be.Node,ae.Node,reverse,guards);
+                }
+                else if(trackOrder.HasValue || forward>0 || reverse>0)
+                    Order(ae.Node,be.Node,forward,be.Node,ae.Node,reverse,guards,trackOrder??builder.Boolean());
+            }
         }
-        CheckBudget();return new(station,builder.Build(),events,boundaries,modes,choices);
+        CheckBudget();return new(station,builder.Build(),events,boundaries,modes,sectionGuards,choices,occupationOrders);
 
         int AddEvent(string id,TimetableEventSide side,double value)
         {
@@ -82,22 +128,28 @@ internal static class CormanStationAdapter
             if(++arcCount>maximumArcs)throw new CormanConstructionLimitException("Station difference arc limit");
             builder.Arc(from,to,weight,when);
         }
-        void Order(int from1,int to1,double length1,int from2,int to2,double length2,int[] guards)
+        void Order(int from1,int to1,double length1,int from2,int to2,double length2,int[] guards,int order)
         {
-            int order=builder.Boolean();Arc(from1,to1,length1,[..guards,order]);Arc(from2,to2,length2,[..guards,-order]);
+            Arc(from1,to1,length1,[..guards,order]);Arc(from2,to2,length2,[..guards,-order]);
         }
-        void Headway(int first,int firstRoute,int second,int secondRoute,int[] guards)
+        bool? FirstInSection(string section,int firstTrain,int secondTrain)
         {
-            int forward=HeadwayValue(firstRoute,secondRoute),reverse=HeadwayValue(secondRoute,firstRoute);
-            if(forward==0 && reverse==0)return;
-            Order(first,second,forward,second,first,reverse,guards);
+            foreach(bool direct in new[]{true,false})
+            {
+                string key=BasicMilpModelBuilder.BuildSectionPrecedenceKey(section,
+                    direct?firstTrain:secondTrain,direct?secondTrain:firstTrain);
+                if(!snapshot.SectionPrecedenceByKey.TryGetValue(key,out int bit))continue;
+                sectionGuards[key]=bit;
+                return (bit==0)==direct;
+            }
+            return null;
         }
         int HeadwayValue(int leading,int following)=>instance.TryGetRouteHeadwayRule(leading,following,out var rule)?rule!.MinHeadwaySeconds:0;
-        IEnumerable<(int Node,int Route)> RouteEvents(CormanRouteChoice c)
+        IEnumerable<(int Node,TimetableEventSide Side,RouteRecord Route)> RouteEvents(CormanRouteChoice c)
         {
             var nodes=nodeByStop[c.Requirement.StopId];
-            if(c.Incoming is not null)yield return(nodes.Arrival,c.Incoming.RouteId);
-            if(c.Outgoing is not null)yield return(nodes.Departure,c.Outgoing.RouteId);
+            if(c.Incoming is not null)yield return(nodes.Arrival,TimetableEventSide.Arrival,c.Incoming);
+            if(c.Outgoing is not null)yield return(nodes.Departure,TimetableEventSide.Departure,c.Outgoing);
         }
         (int StartNode,double StartOffset,int EndNode,double EndOffset) Occupation(StationMicroRequirement req)
         {

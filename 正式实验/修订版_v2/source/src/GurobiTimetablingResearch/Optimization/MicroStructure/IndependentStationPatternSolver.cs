@@ -237,7 +237,7 @@ internal static class IndependentStationPatternSolver
                 candidate,
                 witnesses.Where(witness => string.Equals(witness.StationName, station, StringComparison.OrdinalIgnoreCase)).ToArray(),
                 $"{instance.Meta.InstanceName}:{instance.Trains.Count}:{instance.TrainStops.Count}",
-                $"routes={instance.Routes.Count};headways={instance.RouteHeadwayRules.Count};endpoint={endpointOccupationSeconds}",
+                MicroWitnessCertificate.CurrentRuleVersion(instance, endpointOccupationSeconds),
                 CheckerToleranceSeconds: 0,
                 endpointOccupationSeconds));
             if (!build.IsSupported || build.Certificate is null)

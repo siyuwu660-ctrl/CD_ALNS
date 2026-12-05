@@ -20,19 +20,25 @@ public sealed record SectionRelationshipAnalysis(
     IReadOnlySet<string> ActuallyOvertakenStopIds,
     int StationEventPairsChecked,
     int OrderedRoutePairsMissing,
-    IReadOnlyList<ValidationFinding> Findings);
+    IReadOnlyList<ValidationFinding> Findings,
+    int StationEventPairsWithoutOrder = 0);
 
 public static class SectionRelationshipValidator
 {
-    public static SectionRelationshipAnalysis Analyze(TimetablingInstance instance, ReadOnlyCandidate candidate, double tolerance)
+    /// <summary>Audit section continuity, station overtakes and exact selected route separations.</summary>
+    /// <param name="instance">Original railway data, including directional route rules.</param>
+    /// <param name="candidate">Complete snapshot and resource witnesses.</param>
+    /// <param name="tolerance">Existing tolerance for the section continuity and overtake checks.</param>
+    /// <param name="endpointOccupationSeconds">Preparation or storage duration at stopping endpoints.</param>
+    /// <returns>Evidence and findings for the selected movements.</returns>
+    public static SectionRelationshipAnalysis Analyze(TimetablingInstance instance, ReadOnlyCandidate candidate, double tolerance,
+        int endpointOccupationSeconds = 0)
     {
         List<ValidationFinding> findings = [];
         List<SectionPairEvidence> pairEvidence = [];
         Dictionary<int, int> ranks = instance.Trains.OrderBy(train => train.OrderedStops[0].RawDepTimeSeconds ?? train.OrderedStops[0].EarliestDepSeconds)
             .ThenBy(train => train.TrainIndex).Select((train, index) => (train.TrainIndex, index))
             .ToDictionary(item => item.TrainIndex, item => item.index);
-        Dictionary<string, ReadOnlyWitness> witnesses = candidate.Witnesses.GroupBy(w => w.RequirementId, StringComparer.OrdinalIgnoreCase)
-            .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.Single(), StringComparer.OrdinalIgnoreCase);
         int missingOrderedPairs = 0;
 
         foreach (SectionRecord section in instance.Sections)
@@ -60,14 +66,7 @@ public static class SectionRelationshipValidator
                             Math.Min(Math.Abs(second.Departure - first.Departure), Math.Abs(second.Arrival - first.Arrival)),
                             "Data/JZ/区间.csv + saved timetable", "Order reverses inside a section, implying an impossible in-section overtake."));
 
-                    int? firstOutgoing = witnesses.GetValueOrDefault(first.Start.StopId)?.OutgoingRouteId;
-                    int? secondOutgoing = witnesses.GetValueOrDefault(second.Start.StopId)?.OutgoingRouteId;
-                    CheckHeadway(instance, "SECTION_EXACT_HEADWAY_ORIGIN", business, firstOutgoing, first.Departure,
-                        secondOutgoing, second.Departure, tolerance, findings, ref missingOrderedPairs);
-                    int? firstIncoming = witnesses.GetValueOrDefault(first.End.StopId)?.IncomingRouteId;
-                    int? secondIncoming = witnesses.GetValueOrDefault(second.End.StopId)?.IncomingRouteId;
-                    CheckHeadway(instance, "SECTION_EXACT_HEADWAY_DESTINATION", business, firstIncoming, first.Arrival,
-                        secondIncoming, second.Arrival, tolerance, findings, ref missingOrderedPairs);
+                    // Selected section-end events are audited once in the station pair traversal below.
                 }
                 else if (section.SectionType.Contains("\u5355\u7ebf", StringComparison.OrdinalIgnoreCase))
                 {
@@ -84,8 +83,9 @@ public static class SectionRelationshipValidator
         }
 
         HashSet<string> overtaken = ResolveOvertakes(instance, candidate, tolerance, findings);
-        int stationPairs = CheckAllSelectedStationEvents(instance, candidate, tolerance, findings, ref missingOrderedPairs);
-        return new SectionRelationshipAnalysis(pairEvidence, overtaken, stationPairs, missingOrderedPairs, findings);
+        int stationPairs = CheckAllSelectedStationEvents(instance, candidate, endpointOccupationSeconds, findings,
+            ref missingOrderedPairs, out int stationPairsWithoutOrder);
+        return new SectionRelationshipAnalysis(pairEvidence, overtaken, stationPairs, missingOrderedPairs, findings, stationPairsWithoutOrder);
     }
 
     private static Traversal[] ResolveTraversals(TimetablingInstance instance, SectionRecord section, ReadOnlyCandidate candidate)
@@ -178,81 +178,198 @@ public static class SectionRelationshipValidator
         return overtaken;
     }
 
-    private static int CheckAllSelectedStationEvents(
-        TimetablingInstance instance,
-        ReadOnlyCandidate candidate,
-        double tolerance,
-        ICollection<ValidationFinding> findings,
-        ref int missingOrderedPairs)
+    /// <summary>Evaluate each selected station event pair with a common visit order on a shared track.</summary>
+    /// <param name="instance">Route records and original ordered headway table.</param>
+    /// <param name="candidate">Saved timetable, witnesses and section order bits.</param>
+    /// <param name="endpointSeconds">Occupation duration for a stopping endpoint.</param>
+    /// <param name="findings">Receives physical-order and selected-route violations.</param>
+    /// <param name="missingOrderedPairs">Accumulates missing directed rule lookups.</param>
+    /// <param name="pairsWithoutOrder">Number of selected event pairs whose coincident occupations lack direction evidence.</param>
+    /// <returns>The number of distinct eligible event pairs examined.</returns>
+    private static int CheckAllSelectedStationEvents(TimetablingInstance instance, ReadOnlyCandidate candidate,
+        int endpointSeconds, ICollection<ValidationFinding> findings, ref int missingOrderedPairs, out int pairsWithoutOrder)
     {
-        List<SelectedEvent> events = [];
-        foreach (ReadOnlyWitness witness in candidate.Witnesses)
-        {
-            if (witness.IncomingRouteId.HasValue && candidate.ArrivalSecondsByStopId.TryGetValue(witness.RequirementId, out double arrival))
-                events.Add(new SelectedEvent(witness.StationName, witness.RequirementId, witness.TrainIndex, "Incoming", witness.IncomingRouteId.Value, arrival));
-            if (witness.OutgoingRouteId.HasValue && candidate.DepartureSecondsByStopId.TryGetValue(witness.RequirementId, out double departure))
-                events.Add(new SelectedEvent(witness.StationName, witness.RequirementId, witness.TrainIndex, "Outgoing", witness.OutgoingRouteId.Value, departure));
-        }
+        pairsWithoutOrder = 0;
+        const double tolerance = TimetableTimePolicy.NumericToleranceSeconds;
+        var stops = instance.TrainStops.ToDictionary(stop => stop.StopId, StringComparer.OrdinalIgnoreCase);
+        var routes = instance.Routes.ToDictionary(route => route.RouteId);
+        var savedOrders = IndexTrackOrders(candidate, findings);
         int checkedPairs = 0;
-        foreach (IGrouping<string, SelectedEvent> station in events.GroupBy(item => item.Station, StringComparer.OrdinalIgnoreCase))
+        foreach (var station in candidate.Witnesses.Where(witness => stops.ContainsKey(witness.RequirementId))
+                     .GroupBy(witness => witness.StationName, StringComparer.OrdinalIgnoreCase))
         {
-            SelectedEvent[] values = station.ToArray();
-            for (int first = 0; first < values.Length; first++)
-            for (int second = first + 1; second < values.Length; second++)
+            var visits = station.Select(witness => new
             {
-                if (values[first].TrainIndex == values[second].TrainIndex) continue;
-                checkedPairs++;
-                string business = $"station={station.Key}|{values[first].RequirementId}/{values[first].Side}/route={values[first].RouteId}|" +
-                                  $"{values[second].RequirementId}/{values[second].Side}/route={values[second].RouteId}";
-                CheckHeadway(instance, "STATION_EXACT_ROUTE_HEADWAY", business, values[first].RouteId, values[first].Time,
-                    values[second].RouteId, values[second].Time, tolerance, findings, ref missingOrderedPairs);
+                Witness = witness,
+                Occupation = ResourceAssignmentValidator.Occupation(stops[witness.RequirementId], candidate, endpointSeconds),
+                Events = new[] {
+                    new SelectedEvent(true, witness.IncomingRouteId, candidate.ArrivalSecondsByStopId[witness.RequirementId]),
+                    new SelectedEvent(false, witness.OutgoingRouteId, candidate.DepartureSecondsByStopId[witness.RequirementId])
+                }
+            }).ToArray();
+            for (int firstIndex = 0; firstIndex < visits.Length; firstIndex++)
+            for (int secondIndex = firstIndex + 1; secondIndex < visits.Length; secondIndex++)
+            {
+                var first = visits[firstIndex];
+                var second = visits[secondIndex];
+                ReadOnlyWitness left = first.Witness, right = second.Witness;
+                if (left.TrainIndex == right.TrainIndex) continue;
+                bool sameTrack = string.Equals(left.TrackName, right.TrackName, StringComparison.OrdinalIgnoreCase);
+                bool forward = first.Occupation.End <= second.Occupation.Start + tolerance;
+                bool reverse = second.Occupation.End <= first.Occupation.Start + tolerance;
+                int trackOrder = 0;
+                int upstream = SectionOrder(routes, candidate, left, right, left.IncomingRouteId, right.IncomingRouteId);
+                int downstream = SectionOrder(routes, candidate, left, right, left.OutgoingRouteId, right.OutgoingRouteId);
+                if (sameTrack)
+                {
+                    string key = $"station={station.Key}|track={left.TrackName}|visits={left.RequirementId}/{right.RequirementId}";
+                    int selected = savedOrders.GetValueOrDefault((left.RequirementId, right.RequirementId));
+                    int timed = forward != reverse ? (forward ? 1 : -1) : 0;
+                    trackOrder = selected != 0 ? selected : timed != 0 ? timed : upstream != 0 ? upstream : downstream;
+                    bool selectedContradictsTime = selected != 0 && !(selected > 0 ? forward : reverse);
+                    bool contradictsSection = (upstream != 0 && trackOrder != upstream) || (downstream != 0 && trackOrder != downstream);
+                    if ((forward || reverse) && (selectedContradictsTime || contradictsSection))
+                        findings.Add(Violation("STATION_TRACK_SECTION_ORDER", "HEADWAY", key,
+                            "selected order, occupation intervals and shared section directions agree",
+                            $"selected={selected}, timed={timed}, upstream={upstream}, downstream={downstream}", null,
+                            "trackOrders, saved track occupation and sectionPrecedenceByKey", "Incompatible order witnesses."));
+                    if (trackOrder == 0)
+                    {
+                        // The resource validator reports overlapping occupations. Coincident points require order evidence.
+                        if (forward && reverse)
+                        {
+                            pairsWithoutOrder += first.Events.Count(item => item.RouteId.HasValue) * second.Events.Count(item => item.RouteId.HasValue);
+                            findings.Add(new ValidationFinding("INSUFFICIENT_TRACK_ORDER_EVIDENCE", "EVIDENCE", "INCOMPLETE", key,
+                                "candidate timetable, trackOrders and sectionPrecedenceByKey", "one physical track order",
+                                "coincident occupations without a selected or shared-section order", null,
+                                "CheckAllSelectedStationEvents", "No directed headway can be certified for this pair."));
+                        }
+                        continue;
+                    }
+                }
+                foreach (SelectedEvent firstEvent in first.Events)
+                foreach (SelectedEvent secondEvent in second.Events)
+                {
+                    if (firstEvent.RouteId is not int firstRoute || secondEvent.RouteId is not int secondRoute) continue;
+                    checkedPairs++;
+                    int sideOrder = firstEvent.Incoming == secondEvent.Incoming ? (firstEvent.Incoming ? upstream : downstream) : 0;
+                    CheckHeadway(instance, left, right, firstEvent, secondEvent, firstRoute, secondRoute,
+                        sameTrack ? trackOrder : sideOrder, findings, ref missingOrderedPairs);
+                }
             }
         }
         return checkedPairs;
     }
 
-    private static void CheckHeadway(
-        TimetablingInstance instance,
-        string ruleId,
-        string business,
-        int? firstRoute,
-        double firstTime,
-        int? secondRoute,
-        double secondTime,
-        double tolerance,
-        ICollection<ValidationFinding> findings,
-        ref int missingOrderedPairs)
+    /// <summary>Validate track-order references and index their orientation for each ordered pair of selected visits.</summary>
+    /// <param name="candidate">The original selected visits and any explicitly saved track orders.</param>
+    /// <param name="findings">Receives duplicate, self-referencing, orphaned or mismatched track orders.</param>
+    /// <returns>Directions relative to the original witness visit identifiers, with +1 denoting first before second.</returns>
+    private static Dictionary<(string, string), int> IndexTrackOrders(ReadOnlyCandidate candidate, ICollection<ValidationFinding> findings)
     {
-        if (!firstRoute.HasValue || !secondRoute.HasValue) return;
-        int? forward = instance.TryGetRouteHeadwayRule(firstRoute.Value, secondRoute.Value, out RouteHeadwayRule? f) && f is not null ? f.MinHeadwaySeconds : null;
-        int? reverse = instance.TryGetRouteHeadwayRule(secondRoute.Value, firstRoute.Value, out RouteHeadwayRule? r) && r is not null ? r.MinHeadwaySeconds : null;
-        double delta = secondTime - firstTime;
-        int required;
-        double gap;
-        string basis;
-        if (delta > tolerance)
+        var orders = new Dictionary<(string, string), int>();
+        if (candidate.TrackOrders is not { Count: > 0 }) return orders;
+        var witnesses = candidate.Witnesses.ToLookup(witness => witness.RequirementId, StringComparer.OrdinalIgnoreCase);
+        foreach (var item in candidate.TrackOrders)
         {
-            if (!forward.HasValue) { missingOrderedPairs++; return; }
-            required = forward.Value; gap = delta; basis = $"{firstRoute}->{secondRoute}";
-        }
-        else if (delta < -tolerance)
-        {
-            if (!reverse.HasValue) { missingOrderedPairs++; return; }
-            required = reverse.Value; gap = -delta; basis = $"{secondRoute}->{firstRoute}";
-        }
-        else
-        {
-            if (!forward.HasValue || forward.Value <= tolerance || !reverse.HasValue || reverse.Value <= tolerance)
+            var leading = witnesses[item.LeadingStopId].ToArray();
+            var following = witnesses[item.FollowingStopId].ToArray();
+            if (leading.Length == 1 && following.Length == 1 && leading[0].TrainIndex != following[0].TrainIndex &&
+                SameTrack(leading[0], item) && SameTrack(following[0], item) &&
+                orders.TryAdd((leading[0].RequirementId, following[0].RequirementId), 1))
             {
-                if (!forward.HasValue || !reverse.HasValue) missingOrderedPairs++;
-                return;
+                orders.Add((following[0].RequirementId, leading[0].RequirementId), -1);
+                continue;
             }
-            required = Math.Min(forward.Value, reverse.Value); gap = 0; basis = $"tie:min({firstRoute}->{secondRoute},{secondRoute}->{firstRoute})";
+            findings.Add(Violation("INVALID_TRACK_ORDER_EVIDENCE", "EVIDENCE",
+                $"station={item.StationId}|track={item.TrackId}|visits={item.LeadingStopId}/{item.FollowingStopId}",
+                "one orientation for two distinct trains selected on this station track",
+                "invalid or duplicate directed visit pair", null, "trackOrders and verifiedMicroAssignments",
+                "The saved order does not identify a unique pair of compatible witnesses."));
         }
-        if (gap < required - tolerance)
-            findings.Add(Violation(ruleId, "HEADWAY", business, $"ordered route gap >= {required}",
-                $"gap={gap:R}, times={firstTime:R}/{secondTime:R}, basis={basis}", required - gap,
-                "Data/JZ/间隔时间.csv + saved route IDs", "Selected ordered route pair violates its exact recorded minimum headway."));
+        return orders;
+
+        static bool SameTrack(ReadOnlyWitness witness, ReadOnlyTrackOrder item) =>
+            string.Equals(witness.StationName, item.StationId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(witness.TrackName, item.TrackId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Orient a shared section's saved order relative to the two presented visits.</summary>
+    /// <param name="routes">Input route records by identifier.</param>
+    /// <param name="candidate">Saved binary section decisions.</param>
+    /// <param name="first">First presented visit.</param>
+    /// <param name="second">Second presented visit.</param>
+    /// <param name="firstRoute">First selected route on this event side.</param>
+    /// <param name="secondRoute">Second selected route on the same side.</param>
+    /// <returns>Positive for first before second, negative for the reverse, or zero without a saved shared order.</returns>
+    /// <exception cref="InvalidDataException">A present section order is not binary.</exception>
+    private static int SectionOrder(IReadOnlyDictionary<int, RouteRecord> routes, ReadOnlyCandidate candidate,
+        ReadOnlyWitness first, ReadOnlyWitness second, int? firstRoute, int? secondRoute)
+    {
+        if (firstRoute is not int firstId || secondRoute is not int secondId ||
+            !routes.TryGetValue(firstId, out var firstRecord) || !routes.TryGetValue(secondId, out var secondRecord) ||
+            !string.Equals(firstRecord.SectionName, secondRecord.SectionName, StringComparison.OrdinalIgnoreCase))
+            return 0;
+        string section = firstRecord.SectionName;
+        int orientation = 1;
+        if (!candidate.SectionPrecedenceByKey.TryGetValue($"{section}::{first.TrainIndex}::{second.TrainIndex}", out int order))
+        {
+            if (!candidate.SectionPrecedenceByKey.TryGetValue($"{section}::{second.TrainIndex}::{first.TrainIndex}", out order))
+                return 0;
+            orientation = -1;
+        }
+        return order switch { 0 => orientation, 1 => -orientation, _ => throw new InvalidDataException($"Non-binary order {order} on {section}.") };
+    }
+
+    /// <summary>Check a forced directed gap, or normal throat compatibility when no physical direction is fixed.</summary>
+    /// <param name="instance">Original ordered route headway table.</param>
+    /// <param name="first">First presented visit.</param>
+    /// <param name="second">Second presented visit.</param>
+    /// <param name="firstEvent">Selected event of the first train.</param>
+    /// <param name="secondEvent">Selected event of the second train.</param>
+    /// <param name="firstRoute">Nonempty first route identifier.</param>
+    /// <param name="secondRoute">Nonempty second route identifier.</param>
+    /// <param name="order">Positive for first before second, negative for reverse, zero for free throat order.</param>
+    /// <param name="findings">Receives violations with the actual directed routes and times.</param>
+    /// <param name="missingOrderedPairs">Accumulates absent directed business rules.</param>
+    private static void CheckHeadway(TimetablingInstance instance, ReadOnlyWitness first, ReadOnlyWitness second,
+        SelectedEvent firstEvent, SelectedEvent secondEvent, int firstRoute, int secondRoute, int order,
+        ICollection<ValidationFinding> findings, ref int missingOrderedPairs)
+    {
+        const double tolerance = TimetableTimePolicy.NumericToleranceSeconds;
+        double delta = secondEvent.Time - firstEvent.Time;
+        if (order == 0)
+        {
+            if (delta > tolerance) order = 1;
+            else if (delta < -tolerance) order = -1;
+            else
+            {
+                // Independent throat operations may choose either direction only for this unconstrained event pair.
+                bool hasForward = instance.TryGetRouteHeadwayRule(firstRoute, secondRoute, out var forward);
+                bool hasReverse = instance.TryGetRouteHeadwayRule(secondRoute, firstRoute, out var reverse);
+                if (!hasForward || !hasReverse) { missingOrderedPairs++; return; }
+                int forwardSeconds = forward!.MinHeadwaySeconds, reverseSeconds = reverse!.MinHeadwaySeconds;
+                if (delta >= forwardSeconds - tolerance || -delta >= reverseSeconds - tolerance) return;
+                order = forwardSeconds - delta <= reverseSeconds + delta ? 1 : -1;
+            }
+        }
+        bool direct = order > 0;
+        int leadingRoute = direct ? firstRoute : secondRoute, followingRoute = direct ? secondRoute : firstRoute;
+        bool recorded = instance.TryGetRouteHeadwayRule(leadingRoute, followingRoute, out var rule);
+        if (!recorded) missingOrderedPairs++;
+        int required = rule?.MinHeadwaySeconds ?? 0;
+        double gap = direct ? delta : -delta;
+        if (gap >= required - tolerance) return;
+        var leader = direct ? first : second;
+        var follower = direct ? second : first;
+        var earlier = direct ? firstEvent : secondEvent;
+        var later = direct ? secondEvent : firstEvent;
+        string id = $"station={leader.StationName}|tracks={leader.TrackName}/{follower.TrackName}|" +
+            $"{leader.RequirementId}/{(earlier.Incoming ? "in" : "out")}/route={leadingRoute}|" +
+            $"{follower.RequirementId}/{(later.Incoming ? "in" : "out")}/route={followingRoute}";
+        findings.Add(Violation("STATION_EXACT_ROUTE_HEADWAY", "HEADWAY", id, $"ordered route gap >= {required}",
+            $"gap={gap:R}, times={earlier.Time:R}/{later.Time:R}, basis={leadingRoute}->{followingRoute}", required-gap,
+            "间隔时间.csv + saved route IDs", recorded ? "Selected routes violate the recorded directed headway." : "Selected events reverse the required physical direction."));
     }
 
     private static int Compare(double first, double second, double tolerance) =>
@@ -263,5 +380,5 @@ public static class SectionRelationshipValidator
 
     private sealed record Traversal(TrainRecord Train, TrainStopRecord Start, TrainStopRecord End,
         TravelDirection Direction, double Departure, double Arrival);
-    private sealed record SelectedEvent(string Station, string RequirementId, int TrainIndex, string Side, int RouteId, double Time);
+    private sealed record SelectedEvent(bool Incoming, int? RouteId, double Time);
 }

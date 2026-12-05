@@ -104,6 +104,7 @@ internal static class MicroPatternCombinationIdentity
             payload.AppendLine(pattern.CandidateSnapshotFingerprint);
             payload.AppendLine(pattern.DataVersion);
             payload.AppendLine(pattern.RuleVersion);
+            payload.AppendLine(pattern.SectionGuardIdentity());
             payload.AppendLine(pattern.CheckerToleranceSeconds.ToString());
             foreach (VerifiedMicroAssignmentWitness witness in pattern.Witnesses.OrderBy(
                          witness => witness.RequirementId, StringComparer.OrdinalIgnoreCase))

@@ -27,7 +27,7 @@ internal static class CormanCutGenerator
         return terms.GroupBy(t=>(t.From,t.To)).Select(g=>g.MinBy(t=>t.Length)!)
             .OrderBy(t=>t.From).ThenBy(t=>t.To).ThenBy(t=>t.Length).ToArray();
     }
-    internal static bool Satisfied(IEnumerable<CormanTerm> terms,IReadOnlyDictionary<int,double> times,double tolerance=1e-7)
+    internal static bool Satisfied(IEnumerable<CormanTerm> terms,IReadOnlyDictionary<int,double> times,double tolerance=CormanSmtSolver.Epsilon)
         =>terms.Any(t=>(t.To==0?0:times[t.To])-(t.From==0?0:times[t.From])+tolerance>=t.Length);
 
     internal static CormanAggregationResult Aggregate(CormanProblem problem,IReadOnlyDictionary<int,CormanBoundary> original,

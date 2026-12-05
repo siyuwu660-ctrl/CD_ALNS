@@ -1050,7 +1050,7 @@ public static class MicroStructureExperimentRunner
                 snapshot,
                 station.ToArray(),
                 $"{instance.Meta.InstanceName}:{instance.Trains.Count}:{instance.TrainStops.Count}",
-                $"routes={instance.Routes.Count};headways={instance.RouteHeadwayRules.Count};endpoint={endpointOccupationSeconds}",
+                MicroWitnessCertificate.CurrentRuleVersion(instance, endpointOccupationSeconds),
                 1,
                 endpointOccupationSeconds));
             if (build.IsSupported && build.Certificate is not null) result.Add(build.Certificate);

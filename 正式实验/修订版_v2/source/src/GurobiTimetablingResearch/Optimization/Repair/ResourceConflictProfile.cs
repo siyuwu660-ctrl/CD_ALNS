@@ -2,7 +2,7 @@ using GurobiTimetablingResearch.Domain;
 
 namespace GurobiTimetablingResearch.Optimization;
 
-internal sealed record ResourcePairConflict(string StationName,string FirstStopId,string SecondStopId,double Seconds);
+internal sealed record ResourcePairConflict(string StationName,string FirstStopId,string SecondStopId,double Seconds, bool IncompatibleOrder = false);
 internal sealed record ResourceStationProfile(string StationName,string Identity,MicroSolveStatus Status,
     IReadOnlyList<StationRouteTrackAlternative> Assignments,IReadOnlyList<ResourcePairConflict> Conflicts,
     IReadOnlyList<string> CoreStopIds);
@@ -16,19 +16,27 @@ internal static class ResourceConflictProfiler
     {
         Dictionary<string,ResourceStationProfile> stations=new(StringComparer.OrdinalIgnoreCase);
         var trainById=instance.Trains.ToDictionary(t=>t.TrainIndex);
+        var trackIndex = new TrackOrderIndex(snapshot.TrackOrders);
         var groups=instance.TrainStops.GroupBy(s=>s.StationName,StringComparer.OrdinalIgnoreCase).ToArray();
+        string orderIdentity = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(string.Join(";", snapshot.SectionPrecedenceByKey.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => $"{pair.Key}={pair.Value}")))));
         foreach(var group in groups)
         {
             if(remaining()<=0) break;
             string identity=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
                 string.Join(";",group.OrderBy(s=>s.StopId,StringComparer.Ordinal).Select(s=>
                     FormattableString.Invariant($"{s.StopId}:{snapshot.ArrivalSecondsByStopId[s.StopId]:R}:{snapshot.DepartureSecondsByStopId[s.StopId]:R}:{snapshot.StopByStopId[s.StopId]}"))))));
+            var physical = (snapshot.TrackOrders ?? []).Where(item => item.StationId.Equals(group.Key, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(item => item.LeadingStopId, StringComparer.Ordinal).ThenBy(item => item.FollowingStopId, StringComparer.Ordinal);
+            identity += orderIdentity + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(string.Join("\n", physical.Select(item => item.ToString())))));
             var resourceChoices=preferred?.Where(p=>p.StationName.Equals(group.Key,StringComparison.OrdinalIgnoreCase)).ToArray()??[];
             if(resourceChoices.Length==0 && previous?.Stations.TryGetValue(group.Key,out var cached)==true && cached.Identity==identity && cached.Status!=MicroSolveStatus.Unknown)
             { stations.Add(group.Key,cached);continue; }
             var requirements=group.Select(s=>StationLevelMicroFeasibilitySlave.BuildRequirementForMode(instance,trainById[s.TrainIndex],s,
                 snapshot.StopByStopId[s.StopId]==1,snapshot.ArrivalSecondsByStopId[s.StopId],snapshot.DepartureSecondsByStopId[s.StopId])).ToArray();
-            var assignmentRequirements=requirements.Select(AssignmentRequirement).ToArray();
+            var assignmentRequirements=requirements.Select(r => AssignmentRequirement(r) with { SectionOrders = snapshot.SectionPrecedenceByKey, TrackOrders = trackIndex }).ToArray();
             var domains=assignmentRequirements.Select(StationRouteTrackAssignmentSolver.BuildAlternatives).ToArray();
             if(domains.Any(d=>d.Count==0))
             {
@@ -93,8 +101,9 @@ internal static class ResourceConflictProfiler
             List<ResourcePairConflict> conflicts=[];
             for(int a=0;a<selected.Length;a++) for(int b=a+1;b<selected.Length;b++)
             {
-                double cost=PairCost(selected[a],selected[b],Headway);
-                if(cost>1e-6) conflicts.Add(new(group.Key,selected[a].RequirementId,selected[b].RequirementId,cost));
+                double cost = StationRouteTrackAssignmentSolver.PairViolation(selected[a], selected[b], Headway, out bool incompatibleOrder);
+                if (incompatibleOrder || cost > TimetableTimePolicy.NumericToleranceSeconds)
+                    conflicts.Add(new(group.Key, selected[a].RequirementId, selected[b].RequirementId, cost, incompatibleOrder));
             }
             stations.Add(group.Key,new(group.Key,identity,exact.Status,selected,conflicts,
                 exact.InfeasibleCore?.RequirementIds??[]));
@@ -116,23 +125,5 @@ internal static class ResourceConflictProfiler
     }
 
     internal static double PairCost(StationRouteTrackAlternative a,StationRouteTrackAlternative b,Func<int,int,int?> headway)
-    {
-        double cost=0;
-        if(a.TrackName.Equals(b.TrackName,StringComparison.OrdinalIgnoreCase))
-        {
-            double deficit=Math.Min(a.OccupationEndSeconds-b.OccupationStartSeconds,b.OccupationEndSeconds-a.OccupationStartSeconds);
-            if(deficit>TimetableTimePolicy.NumericToleranceSeconds) cost+=deficit;
-        }
-        foreach(var first in new[]{(a.IncomingRoute,a.ArrivalSeconds),(a.OutgoingRoute,a.DepartureSeconds)})
-        foreach(var second in new[]{(b.IncomingRoute,b.ArrivalSeconds),(b.OutgoingRoute,b.DepartureSeconds)})
-        {
-            if(first.Item1 is null || second.Item1 is null) continue;
-            int? forward=headway(first.Item1.RouteId,second.Item1.RouteId),reverse=headway(second.Item1.RouteId,first.Item1.RouteId);
-            if(forward is null && reverse is null) continue;
-            double deficit=Math.Min(Math.Max(0,(forward??0)-(second.Item2-first.Item2)),
-                Math.Max(0,(reverse??0)-(first.Item2-second.Item2)));
-            if(deficit>TimetableTimePolicy.NumericToleranceSeconds) cost+=deficit;
-        }
-        return cost;
-    }
+        => StationRouteTrackAssignmentSolver.PairViolation(a, b, headway, out _);
 }

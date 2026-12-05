@@ -10,7 +10,7 @@ namespace GurobiTimetablingResearch.Optimization;
 /// </summary>
 internal static class CormanSmtSolver
 {
-    internal const double Epsilon=1e-7;
+    internal const double Epsilon=GurobiTimetablingResearch.Domain.TimetableTimePolicy.NumericToleranceSeconds;
     internal static CormanSmtResult Solve(CormanProblem problem,IReadOnlyDictionary<int,CormanBoundary> boundaries,
         Func<bool> withinBudget,long maximumSearchNodes=long.MaxValue)
         =>new Search(problem,boundaries,withinBudget,maximumSearchNodes).Run();

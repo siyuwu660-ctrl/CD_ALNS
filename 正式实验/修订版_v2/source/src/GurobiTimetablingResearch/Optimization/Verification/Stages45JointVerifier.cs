@@ -34,7 +34,7 @@ internal static class Stages45JointVerifier
         FullMacroCandidateVerification macro=FullMacroCandidateVerifier.Verify(instance,candidate,policy,remaining,solveSeconds,
             Path.Combine(output,$"round_{round:D3}_complete.log"),(model,canonical)=>
             {
-                var request=new MicroFeasibilitySlaveRequest(RemainingSeconds:remaining,FixedAssignments:preferredAssignments);
+                var request=new MicroFeasibilitySlaveRequest(RemainingSeconds:remaining,FixedAssignments:preferredAssignments, TrackOrders:candidate.TrackOrders);
                 var slave=CheckerMicroValidationFactory.CreateSlave(StationEndpointOccupationPolicy.DefaultSeconds).Solve(model,request);
                 var independent=CheckerMicroValidationFactory.CreateChecker(StationEndpointOccupationPolicy.DefaultSeconds).Validate(model,request);
                 if(knownTimeCutIds is not null)
@@ -80,6 +80,10 @@ internal static class Stages45JointVerifier
                 }
                 string fingerprint=SnapshotFingerprint.Calculate(canonical);
                 var assignments=VerifiedMicroAssignmentWitnessBuilder.Capture(slave,fingerprint);
+                if (slave.Status == MicroSolveStatus.Feasible)
+                    canonical = canonical with { TrackOrders = slave.StationResults.SelectMany(station =>
+                        StationRouteTrackAssignmentSolver.CaptureOrders(station.StationName, station.AssignmentResult.SelectedAlternatives,
+                            (leading, following) => instance.TryGetRouteHeadwayRule(leading, following, out var rule) ? rule!.MinHeadwaySeconds : null)).ToArray() };
                 var fixedCheck=VerifiedMicroAssignmentValidator.Validate(instance,canonical,assignments,slave,StationEndpointOccupationPolicy.DefaultSeconds);
                 var identity=MacroMicroJointAcceptancePolicy.CheckIdentity(fingerprint,instance.TrainStops.Select(s=>s.StopId),assignments);
                 var witnessErrors=fixedCheck.Findings.Where(f=>f.Code!="missing_saved_witness").ToArray();

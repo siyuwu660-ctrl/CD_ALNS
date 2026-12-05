@@ -39,7 +39,7 @@ public static class ReadOnlyValidationApplication
         SectionRelationshipAnalysis section;
         if (completeness.IsComplete)
         {
-            section = SectionRelationshipValidator.Analyze(instance, candidate, options.TimeToleranceSeconds);
+            section = SectionRelationshipValidator.Analyze(instance, candidate, options.TimeToleranceSeconds, options.EndpointOccupationSeconds);
             findings.AddRange(section.Findings);
             findings.AddRange(ResourceAssignmentValidator.Validate(instance, candidate, options.EndpointOccupationSeconds, options.TimeToleranceSeconds));
             findings.AddRange(TemporalRulesValidator.Validate(instance, candidate, section.ActuallyOvertakenStopIds, options.TimeToleranceSeconds));
@@ -61,7 +61,9 @@ public static class ReadOnlyValidationApplication
         bool coverageComplete = inputComplete && completeness.IsComplete &&
                                 coverage.All(row => row.ValidatorStatus is "COMPLETE" or "N/A") &&
                                 !findings.Any(finding => finding.Severity is "ERROR" or "UNSUPPORTED");
-        bool evidenceComplete = !identity.Findings.Any(finding => finding.Severity is "ERROR" or "INCOMPLETE" or "UNSUPPORTED") && frozenMatches;
+        bool evidenceComplete = frozenMatches &&
+            !identity.Findings.Any(finding => finding.Severity is "ERROR" or "INCOMPLETE" or "UNSUPPORTED") &&
+            !findings.Any(finding => finding.Severity == "INCOMPLETE");
         int hardViolations = ValidationConclusionClassifier.CountViolations(findings);
 
         EvidenceHashSnapshot after = EvidenceHashTracker.Capture(evidencePaths, "after");

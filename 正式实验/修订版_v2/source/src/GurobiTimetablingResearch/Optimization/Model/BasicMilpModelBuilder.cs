@@ -222,6 +222,7 @@ public sealed class BasicMilpModelBuilder
                 result,
                 component,
                 _endpointOccupationSeconds);
+            result.PhysicalStationExtensions.Add(augmentation);
             result.PromotedMicroAlternativeVariableCount += augmentation.AlternativeCount;
             result.PromotedMicroOrderVariableCount += augmentation.OrderVariableCount;
             result.PromotedMicroLegacyOrderVariableCount += augmentation.LegacyOrderVariableCount;
