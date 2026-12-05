@@ -38,6 +38,9 @@ internal static class StrictResourceRepairRunner
         var instance=new NormalizedDatasetLoader().Load(dataset);
         var anchor=MasterSolutionSnapshotStore.Load(input,instance.Meta.InstanceName,instance.Trains.Select(t=>t.TrainIndex).ToHashSet()) with
             {VerifiedMicroAssignments=null,BoundReport=null,SolutionRole=TimetableSolutionRole.WorkingSolution};
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.ResolveSavedSeconds(anchor.EndpointOccupationSeconds,
+            CheckerEndpointOccupationArgumentParser.ParseOptional(args));
+        anchor=anchor with {EndpointOccupationSeconds=endpointOccupationSeconds};
         var policy=ServiceWindowPolicy.Create(instance,new(true));
         var original=ServiceBusinessObjectiveEvaluator.Calculate(instance,anchor,policy);
         Write("configuration.json",new{kind="StrictContractMigrationRepair_NotFromZeroBenchmark",dataset,input,budget,
@@ -45,12 +48,12 @@ internal static class StrictResourceRepairRunner
             binarySha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(typeof(StrictResourceRepairRunner).Assembly.Location))),
             dataFiles=Directory.GetFiles(dataset,"*.csv").ToDictionary(p=>Path.GetFileName(p)!,p=>Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(p)))),
             strictBusinessTimingRelaxationSeconds=0,numericToleranceSeconds=TimetableTimePolicy.NumericToleranceSeconds,
-            processPrivateMemoryLimitGiB=12,passingDurationSeconds=0,clearanceInRecordedHeadways=true,endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds,
+            processPrivateMemoryLimitGiB=12,passingDurationSeconds=0,clearanceInRecordedHeadways=true,endpointOccupationSeconds,
             stoppingPatternFixed=true,originDeparturesAndDestinationArrivalsFixed=!wide,original});
         try
         {
             Progress("FixedTimeResourceReassignment");
-            var profile=ResourceConflictProfiler.Evaluate(instance,anchor,Left);
+            var profile=ResourceConflictProfiler.Evaluate(instance,anchor,Left,endpointOccupationSeconds:endpointOccupationSeconds);
             var diagnosis=DirectedCandidateDiagnostics.Analyze(instance,anchor);
             Write("initial_diagnosis.json",new{profile.Complete,profile.UnknownStations,profile.ViolationSeconds,profile.Conflicts,
                 stations=profile.Stations.Values.Select(s=>new{s.StationName,s.Status,s.CoreStopIds}),
@@ -75,13 +78,14 @@ internal static class StrictResourceRepairRunner
                 double seconds=Math.Min(wide?600:round==1?240:round==2?360:600,Left()-90);
                 Progress("LocalStrictRepair",new{round,radius,freeOperations=free.Count,seconds,originDeparturesAndDestinationArrivalsFixed=!wide});
                 var result=ResourceLocalSolver.Solve(template,anchor,neighborhood,profile,
-                    new(seconds,Path.Combine(output,$"repair_{round}.log"),RequireZeroMicro:true,BoundedAlnsConstruction:true,StopAtZeroMicro:true),Left);
+                    new(seconds,Path.Combine(output,$"repair_{round}.log"),RequireZeroMicro:true,BoundedAlnsConstruction:true,StopAtZeroMicro:true,
+                        EndpointOccupationSeconds:endpointOccupationSeconds),Left);
                 Write($"repair_{round}.json",result with{Candidate=null,SelectedResources=null,TightLinks=null});
                 if(result.Candidate is null)continue;
                 var candidate=result.Candidate;
                 MasterSolutionSnapshotStore.Save(Path.Combine(output,$"candidate_{round}.snapshot.json"),instance.Meta.InstanceName,candidate);
                 Progress("GlobalResourceCheck",new{round});
-                var checkedProfile=ResourceConflictProfiler.Evaluate(instance,candidate,Left,preferred:result.SelectedResources);
+                var checkedProfile=ResourceConflictProfiler.Evaluate(instance,candidate,Left,preferred:result.SelectedResources,endpointOccupationSeconds:endpointOccupationSeconds);
                 Write($"profile_{round}.json",new{checkedProfile.Complete,checkedProfile.UnknownStations,checkedProfile.ViolationSeconds,checkedProfile.Conflicts});
                 if(ResourceLnsRunner.ShouldStrictlyVerify(checkedProfile) && Verify(candidate,round))return 0;
             }
@@ -98,7 +102,7 @@ internal static class StrictResourceRepairRunner
         bool Verify(MasterSolutionSnapshot candidate,int round)
         {
             Progress("CompleteMacroMicroAndSavedReadback",new{round});
-            var proof=Stages45JointVerifier.Verify(instance,candidate,policy,Left,Math.Min(120,Left()),output,round,promotionSlots:0);
+            var proof=Stages45JointVerifier.Verify(instance,candidate,policy,Left,Math.Min(120,Left()),output,round,promotionSlots:0,endpointOccupationSeconds:endpointOccupationSeconds);
             if(!proof.JointFeasible||proof.Canonical is null||proof.Readback?.Passed!=true)return false;
             var best=proof.Canonical;var objective=ServiceBusinessObjectiveEvaluator.Calculate(instance,best,policy);
             MasterSolutionSnapshotStore.Save(Path.Combine(output,"repaired_joint.snapshot.json"),instance.Meta.InstanceName,best);

@@ -10,17 +10,20 @@ using GurobiTimetablingResearch.IO;
 namespace GurobiTimetablingResearch.Optimization;
 
 internal sealed record CormanLbbdOptions(string OutputDirectory,double TotalSeconds=43200,double MasterSeconds=7200,
-    double SubproblemSeconds=7200,int AggregationCuts=0,int Seed=0,int Threads=4,int MaximumRounds=100000,int MaximumStationArcs=2_000_000,bool SpanFirst=false)
+    double SubproblemSeconds=7200,int AggregationCuts=0,int Seed=0,int Threads=4,int MaximumRounds=100000,int MaximumStationArcs=2_000_000,bool SpanFirst=false,
+    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds,int Workers=1)
 {
     internal void Validate()
     {
         if(string.IsNullOrWhiteSpace(OutputDirectory) || new[]{TotalSeconds,MasterSeconds,SubproblemSeconds}.Any(x=>!double.IsFinite(x)||x<=0)
             || AggregationCuts<0 || Seed<0 || Seed>2_000_000_000 || Threads<1 || MaximumRounds<1 || MaximumStationArcs<1)
             throw new ArgumentException("Invalid Corman LBBD budget/options");
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(null,EndpointOccupationSeconds);
     }
 }
 internal sealed record CormanLbbdResult(string Status,bool JointFeasible,int Rounds,int Cuts,double Seconds,
-    bool MasterOptimalAtAcceptance,ServiceObjectiveVector? Objective,string StopReason,int? NativeStatus)
+    bool MasterOptimalAtAcceptance,ServiceObjectiveVector? Objective,string StopReason,int? NativeStatus,
+    [property: System.Text.Json.Serialization.JsonPropertyName("runtimeProvenance")] RuntimeProvenance RuntimeProvenance)
 {
     /// <summary>Business comparator key for the accepted timetable in the summary.</summary>
     public object? ObjectiveSelectionKey => ResourceSpanObjectivePolicy.SummaryKey(Objective);
@@ -36,7 +39,7 @@ internal static class CormanLbbdRunner
             if(arg=="--corman-lbbd")continue;
             int equal=arg.IndexOf('=');if(equal<0 || !values.TryAdd(arg[..equal],arg[(equal+1)..]))throw new ArgumentException("Malformed/duplicate Corman argument: "+arg);
         }
-        string[] allowed=["--dataset","--corman-output","--corman-total","--corman-master","--corman-subproblem","--corman-aggregation-cuts","--corman-seed","--corman-threads","--corman-max-rounds","--corman-max-station-arcs","--corman-objective"];
+        string[] allowed=["--dataset","--corman-output","--corman-total","--corman-master","--corman-subproblem","--corman-aggregation-cuts","--corman-seed","--corman-threads","--corman-max-rounds","--corman-max-station-arcs","--corman-objective","--endpoint-occupation-seconds","--workers"];
         if(values.Keys.Except(allowed).Any())throw new ArgumentException("Unsupported Corman argument; ALNS and saved-candidate inputs are not accepted");
         string Need(string key)=>values.TryGetValue(key,out var value)?value:throw new ArgumentException("Missing "+key);
         double D(string key,double fallback)=>values.TryGetValue(key,out var v)?double.Parse(v,CultureInfo.InvariantCulture):fallback;
@@ -45,7 +48,8 @@ internal static class CormanLbbdRunner
         if(objectiveMode is not ("service-first" or "span-first"))throw new ArgumentException("Unknown Corman objective order");
         var options=new CormanLbbdOptions(Need("--corman-output"),D("--corman-total",43200),D("--corman-master",7200),
             D("--corman-subproblem",7200),I("--corman-aggregation-cuts",0),I("--corman-seed",0),I("--corman-threads",4),
-            I("--corman-max-rounds",100000),I("--corman-max-station-arcs",2_000_000),objectiveMode=="span-first");
+            I("--corman-max-rounds",100000),I("--corman-max-station-arcs",2_000_000),objectiveMode=="span-first",
+            CheckerEndpointOccupationArgumentParser.Parse(args),RuntimeProvenance.ParseWorkers(args));
         options.Validate();var instance=new NormalizedDatasetLoader().Load(Path.GetFullPath(Need("--dataset")));
         var result=Solve(instance,options);Console.WriteLine(JsonSerializer.Serialize(result));return result.JointFeasible?0:2;
     }
@@ -65,7 +69,8 @@ internal static class CormanLbbdRunner
         }
         CormanLbbdResult Finish(string status,string reason,bool joint=false,bool masterOptimal=false,ServiceObjectiveVector? objective=null)
         {
-            var result=new CormanLbbdResult(status,joint,round,cuts,clock.Elapsed.TotalSeconds,masterOptimal,objective,reason,nativeStatus);
+            var result=new CormanLbbdResult(status,joint,round,cuts,clock.Elapsed.TotalSeconds,masterOptimal,objective,reason,nativeStatus,
+                RuntimeProvenance.Capture(options.Workers,options.Threads));
             Write("run_summary.json",result);Progress("Finished",result);return result;
         }
         var policy=ServiceWindowPolicy.Create(instance,new(true));
@@ -76,7 +81,8 @@ internal static class CormanLbbdRunner
             paperObjectiveIsDifferent=true,macroRelations="Complete",satBacktracking="FirstUIP_CDCL_Nonchronological",
             proofExtraction="ResolutionParentsFromEmptyClause_Asin2008_Section4_1",
             variant=options.AggregationCuts==1?"Simple":options.AggregationCuts==0?"Aggregated":"CappedAggregation_ProjectSetting",
-            numericTolerance=CormanSmtSolver.Epsilon,endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds,
+            numericTolerance=CormanSmtSolver.Epsilon,endpointOccupationSeconds=options.EndpointOccupationSeconds,
+            runtimeProvenance=RuntimeProvenance.Capture(options.Workers,options.Threads),
             budgetSemantics="SubproblemSeconds per SMT certificate; construction separately capped; total wall clock includes build and verification",
             started=DateTimeOffset.Now});
         try
@@ -108,7 +114,7 @@ internal static class CormanLbbdRunner
                 if(!master.HasIncumbentSolution)return Finish(masterStatus==GRB.Status.INFEASIBLE?"ProvenInfeasible":"UnknownMaster",
                     masterStatus==GRB.Status.INFEASIBLE?"CompleteMasterAndValidCutsInfeasible":"MasterEndedWithoutIncumbent");
                 if(Remaining()<=0)return Finish("UnknownBudget","TotalBudgetAfterMaster");
-                var snapshot=MasterSolutionSnapshot.Capture(master);
+                var snapshot=MasterSolutionSnapshot.Capture(master,endpointOccupationSeconds:options.EndpointOccupationSeconds);
                 var macroCheck=new MasterSolutionValidator().Validate(master);
                 if(!macroCheck.IsFeasible || macroCheck.Violations.Count!=0)
                 {
@@ -117,7 +123,7 @@ internal static class CormanLbbdRunner
                     if(ClosedQuotaCandidateRecovery.HasViolation(instance,snapshot))
                     {
                         var recoveredProof=Stages45JointVerifier.Verify(instance,snapshot,policy,Remaining,
-                            Math.Min(options.MasterSeconds,Remaining()),output,round,promotionSlots:0);
+                            Math.Min(options.MasterSeconds,Remaining()),output,round,promotionSlots:0,endpointOccupationSeconds:options.EndpointOccupationSeconds);
                         if(recoveredProof.JointFeasible && recoveredProof.Canonical is not null && recoveredProof.Readback?.Passed==true)
                         {
                             File.Copy(recoveredProof.Readback.SnapshotPath,Path.Combine(output,"best_joint.snapshot.json"));
@@ -148,7 +154,7 @@ internal static class CormanLbbdRunner
                     }
                     var subClock=Stopwatch.StartNew();bool Budget()=>Remaining()>0 && subClock.Elapsed.TotalSeconds<options.SubproblemSeconds;
                     Progress("BuildingStationSubproblem",new {station});
-                    var sub=CormanStationAdapter.Build(instance,snapshot,station,Budget,options.MaximumStationArcs);
+                    var sub=CormanStationAdapter.Build(instance,snapshot,station,Budget,options.MaximumStationArcs,options.EndpointOccupationSeconds);
                     Progress("SolvingStationSubproblem",new {station,variables=sub.Problem.VariableCount,arcs=sub.Problem.Arcs.Length});
                     var aggregation=CormanCutGenerator.Aggregate(sub.Problem,sub.Boundaries,()=>Remaining()>0,options.AggregationCuts,
                         certificateSeconds:options.SubproblemSeconds,progress:(call,completedCuts,statistics)=>Progress("SolvingStationSubproblem",
@@ -195,7 +201,7 @@ internal static class CormanLbbdRunner
                 {
                     Progress("StrictJointVerification",new {assignments=witnesses.Count});
                     var proof=Stages45JointVerifier.Verify(instance,snapshot with { TrackOrders = trackOrders },policy,Remaining,Math.Min(300,Remaining()),output,round,
-                        promotionSlots:0,preferredAssignments:witnesses);
+                        promotionSlots:0,preferredAssignments:witnesses,endpointOccupationSeconds:options.EndpointOccupationSeconds);
                     if(!proof.JointFeasible || proof.Canonical is null || proof.Readback?.Passed!=true)
                         return Finish("UnknownJointVerification",proof.Status);
                     File.Copy(proof.Readback.SnapshotPath,Path.Combine(output,"best_joint.snapshot.json"));

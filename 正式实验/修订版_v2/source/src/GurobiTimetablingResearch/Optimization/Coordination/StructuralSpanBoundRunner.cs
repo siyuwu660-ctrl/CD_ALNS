@@ -6,6 +6,7 @@ using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text.Json;
+using GurobiTimetablingResearch.Domain;
 using GurobiTimetablingResearch.IO;
 
 namespace GurobiTimetablingResearch.Optimization;
@@ -22,12 +23,35 @@ internal static class StructuralSpanBoundRunner
                 int at=arg.IndexOf('=');
                 if(at<1 || !values.TryAdd(arg[..at],arg[(at+1)..]))throw new ArgumentException("Malformed or duplicate certificate argument.");
             }
-            string[] allowed=["--dataset","--certificate-output","--bound-timing-tolerance"];
+            string[] allowed=["--dataset","--certificate-output","--bound-timing-tolerance","--endpoint-occupation-seconds","--workers"];
             if(values.Keys.Except(allowed).Any())throw new ArgumentException("Certificate accepts no incumbent, local fixing, solver or target-gap options.");
             string Need(string key)=>values.GetValueOrDefault(key)??throw new ArgumentException("Missing "+key);
             string dataset=Path.GetFullPath(Need("--dataset")),output=Path.GetFullPath(Need("--certificate-output"));
             if(File.Exists(output) || Directory.Exists(output))throw new IOException("Refusing to overwrite certificate evidence.");
             double tolerance=double.Parse(values.GetValueOrDefault("--bound-timing-tolerance","0"),CultureInfo.InvariantCulture);
+            int workers=RuntimeProvenance.ParseWorkers(args);
+            int endpointSeconds=CheckerEndpointOccupationArgumentParser.Parse(args,"--endpoint-occupation-seconds=");
+            string outputDirectory=Path.GetDirectoryName(output)!;
+            Directory.CreateDirectory(outputDirectory);
+            string defaultConfiguration=Path.Combine(outputDirectory,"configuration.json");
+            string configurationPath=!output.Equals(defaultConfiguration,StringComparison.OrdinalIgnoreCase) &&
+                !File.Exists(defaultConfiguration) && !Directory.Exists(defaultConfiguration)
+                ? defaultConfiguration
+                : Path.Combine(outputDirectory,Path.GetFileNameWithoutExtension(output)+".configuration.json");
+            using (var configuration=new FileStream(configurationPath,FileMode.CreateNew,FileAccess.Write,FileShare.Read))
+            {
+                JsonSerializer.Serialize(configuration,new
+                {
+                    kind="AnalyticalGlobalSpanLowerBound",
+                    dataset,
+                    certificateOutput=output,
+                    timingToleranceSeconds=tolerance,
+                    endpointOccupationSeconds=endpointSeconds,
+                    macroEndpointOccupationApplies=false,
+                    stationResourceConstraintsIncluded=false,
+                    runtimeProvenance=RuntimeProvenance.Capture(workers)
+                },new JsonSerializerOptions { WriteIndented=true });
+            }
             var hashes=HashDataset(dataset);
             var instance=new NormalizedDatasetLoader().Load(dataset);
             var proof=StructuralSpanBound.Build(instance,tolerance);
@@ -43,16 +67,19 @@ internal static class StructuralSpanBoundRunner
                 binaryPath=binary,binarySha256=HashFile(binary),
                 machine=Environment.MachineName,runtime=Environment.Version.ToString(),optimizerInvoked=false,
                 seconds=clock.Elapsed.TotalSeconds,
+                endpointOccupationSeconds=endpointSeconds,macroEndpointOccupationApplies=false,
+                stationResourceConstraintsIncluded=false,runtimeProvenance=RuntimeProvenance.Capture(workers),
                 proofFormula="F_upper=min(min_origin(latest_departure+eps),min_r(b_r+eps-p_r[k])); L_lower=max(max_destination(earliest_arrival-eps),max_r(a_r-eps+q_r[k])); LB=max(max_train_min_duration,L_lower-F_upper)-1e-6",
                 capacityFormula="LB_section=min(prefix)+(n-1)*max(0,min_all_orders_modes_domains(headway)-eps)+min(suffix)-1e-6; combined LB=max(quota_runtime_LB,all_section_LB)",
                 omittedConstraints="Micro resource assignments, overtaking, maintenance, section stop quotas and max travel times; these only enlarge the domain. Full-domain section headways retained only in the capacity proof. No preferred timetable or incumbent is used.",
                 lowerBoundSeconds,proof,capacityProof
             };
             byte[] json=JsonSerializer.SerializeToUtf8Bytes(evidence,new JsonSerializerOptions { WriteIndented=true,PropertyNamingPolicy=JsonNamingPolicy.CamelCase });
-            Directory.CreateDirectory(Path.GetDirectoryName(output)!);
             using(var file=new FileStream(output,FileMode.CreateNew,FileAccess.Write,FileShare.Read))file.Write(json);
             Console.WriteLine(JsonSerializer.Serialize(new { certificate=output,instance=proof.InstanceName,LowerBoundSeconds=lowerBoundSeconds,
-                proof.FirstDepartureUpperSeconds,proof.LastArrivalLowerSeconds,tolerance,seconds=clock.Elapsed.TotalSeconds,optimizerInvoked=false }));
+                proof.FirstDepartureUpperSeconds,proof.LastArrivalLowerSeconds,tolerance,seconds=clock.Elapsed.TotalSeconds,optimizerInvoked=false,
+                endpointOccupationSeconds=endpointSeconds,macroEndpointOccupationApplies=false,
+                runtimeProvenance=RuntimeProvenance.Capture(workers) }));
             return 0;
         }
         catch(Exception ex) { Console.Error.WriteLine(ex);return 2; }

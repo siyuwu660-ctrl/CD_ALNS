@@ -34,7 +34,15 @@ internal static class StrengthenedSpanBoundModel
         }
         native.Update();return floor;
     }
-    internal static StationMicroRepairAugmentation AddStation(BasicMilpModel m,string station,int index,Func<double> remaining)
+    /// <summary>Adds one station resource layer using the chosen endpoint occupation policy.</summary>
+    /// <param name="m">Borrowed relaxation model.</param>
+    /// <param name="station">Station whose route and track alternatives are included.</param>
+    /// <param name="index">Unique station-layer identifier for native row names.</param>
+    /// <param name="remaining">Remaining construction budget in seconds.</param>
+    /// <param name="endpointOccupationSeconds">Preparation or storage interval in seconds for stopping endpoints.</param>
+    /// <returns>The resource constraints and decisions added for this station.</returns>
+    internal static StationMicroRepairAugmentation AddStation(BasicMilpModel m,string station,int index,Func<double> remaining,
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
     {
         m.Model.Update();var instance=m.Instance;List<StationMicroRequirement> req=[];
         foreach(var stop in instance.TrainStops.Where(s=>s.StationName.Equals(station,StringComparison.OrdinalIgnoreCase)))
@@ -45,20 +53,14 @@ internal static class StrengthenedSpanBoundModel
         }
         int oldRows=m.Model.NumConstrs;
         string prefix="bound_station_"+index;
-        var augmentation=StationMicroRepairModelAugmenter.Apply(m,req,StationEndpointOccupationPolicy.DefaultSeconds,variablePrefix:prefix,remaining:remaining);
+        var augmentation=StationMicroRepairModelAugmenter.Apply(m,req,endpointOccupationSeconds,variablePrefix:prefix,remaining:remaining);
         m.Model.Update();
         foreach(var row in m.Model.GetConstrs().Skip(oldRows))
         {
             string name=row.ConstrName;
             if(!name.EndsWith("_fwd",StringComparison.Ordinal) && !name.EndsWith("_rev",StringComparison.Ordinal))continue;
-            double tolerance=TimetableTimePolicy.BusinessRelaxationSeconds;
-            if(name.Contains("_track_",StringComparison.Ordinal))
-            {
-                // Endpoints are point events; intermediate occupations remain actual dwell intervals.
-                tolerance=TimetableTimePolicy.BusinessRelaxationSeconds;
-            }
             if(row.Sense!=GRB.GREATER_EQUAL)throw new InvalidDataException("Unrecognized separation sense");
-            row.RHS-=tolerance;
+            row.RHS-=TimetableTimePolicy.BusinessRelaxationSeconds;
         }
         m.Model.Update();return augmentation;
     }

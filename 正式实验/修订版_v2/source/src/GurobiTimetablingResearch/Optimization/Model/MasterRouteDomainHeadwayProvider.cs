@@ -31,6 +31,29 @@ internal static class MasterRouteDomainHeadwayProvider
             ResolvePermanentAllowedTracks(instance, followingStop, followingIsStop));
     }
 
+    /// <summary>Finds exact route choices for one event side that can be used by a complete station visit.</summary>
+    /// <param name="instance">Instance providing routes and permanent track restrictions.</param>
+    /// <param name="stop">Visit on the specified side of the section.</param>
+    /// <param name="isStop">Whether the visit stops or passes.</param>
+    /// <param name="sectionName">Section incident to the selected event.</param>
+    /// <param name="isOriginSide">Whether the selected event is the section departure.</param>
+    /// <returns>The legal route choices in the requested mode, or an empty domain.</returns>
+    internal static IReadOnlyList<RouteRecord> ResolveLegalSectionRoutes(
+        TimetablingInstance instance, TrainStopRecord stop, bool isStop, string sectionName, bool isOriginSide)
+    {
+        var train = instance.Trains.First(candidate => candidate.TrainIndex == stop.TrainIndex);
+        var analysis = StopModeDomainResolver.Analyze(instance, train, stop);
+        var capability = isStop ? analysis.Stopping : analysis.Passing;
+        if (!capability.IsFeasible)
+        {
+            return [];
+        }
+
+        var tracks = capability.FeasibleTracks.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return ResolveRoutes(instance, stop.StationName, sectionName, ResolveEvent(isStop, isOriginSide), !isOriginSide)
+            .Where(route => tracks.Contains(route.TrackName)).ToArray();
+    }
+
     internal static int ResolveStationLowerBound(
         TimetablingInstance instance,
         TrainStopRecord leadingStop,

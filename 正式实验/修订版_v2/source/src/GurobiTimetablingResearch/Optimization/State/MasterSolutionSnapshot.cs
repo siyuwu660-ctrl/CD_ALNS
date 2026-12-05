@@ -19,12 +19,13 @@ public sealed record MasterSolutionSnapshot(
     OptimizationBoundReport? BoundReport = null,
     IReadOnlyList<VerifiedMicroAssignmentWitness>? VerifiedMicroAssignments = null,
     ServiceObjectiveVector? ServiceObjective = null,
-    IReadOnlyList<TrackOrderWitness>? TrackOrders = null)
+    IReadOnlyList<TrackOrderWitness>? TrackOrders = null,
+    int? EndpointOccupationSeconds = null)
 {
     public static MasterSolutionSnapshot Capture(
         BasicMilpModel model,
         TimetableSolutionRole solutionRole = TimetableSolutionRole.WorkingSolution,
-        OptimizationBoundReport? boundReport = null)
+        OptimizationBoundReport? boundReport = null, int? endpointOccupationSeconds = null)
     {
         Dictionary<string, double> arrivals = model.ArrivalVars.ToDictionary(
             item => item.Key,
@@ -56,7 +57,7 @@ public sealed record MasterSolutionSnapshot(
             businessObjective,
             solutionRole,
             boundReport, TrackOrders: model.PhysicalStationExtensions.SelectMany(station => station.CaptureSelectedTrackOrders())
-                .Concat(model.FixedPhysicalTrackOrders).Distinct().ToArray());
+                .Concat(model.FixedPhysicalTrackOrders).Distinct().ToArray(), EndpointOccupationSeconds: endpointOccupationSeconds);
         return model.ServiceWindows.Windows.Count == 0 ? snapshot : snapshot with
         {
             ServiceObjective = ServiceBusinessObjectiveEvaluator.Calculate(model.Instance, snapshot, model.ServiceWindows)

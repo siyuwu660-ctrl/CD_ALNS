@@ -34,6 +34,8 @@ public sealed class BasicMilpModelBuilder
     private readonly bool _screenTemporalPrecedence;
     private readonly bool _preserveOmittedOvertakingSupport;
     private readonly bool _boundTimingOuterRelaxation;
+    private readonly bool _useSectionUpperEnvelope;
+    private readonly Dictionary<(string StopId, bool IsStop, bool IsOriginSide), IReadOnlyList<RouteRecord>> _sectionRouteDomains = [];
     private readonly List<TemporalPrecedenceAudit> _temporalAudit = [];
 
     public BasicMilpModelBuilder(
@@ -49,11 +51,13 @@ public sealed class BasicMilpModelBuilder
         ServiceWindowPolicy? serviceWindows = null,
         bool screenTemporalPrecedence = false,
         bool preserveOmittedOvertakingSupport = false,
-        bool boundTimingOuterRelaxation = false)
+        bool boundTimingOuterRelaxation = false,
+        bool useSectionUpperEnvelope = false)
     {
         _instance = instance;
         _boundTimingOuterRelaxation = boundTimingOuterRelaxation;
-        if (boundTimingOuterRelaxation && (screenTemporalPrecedence || serviceWindows?.Windows.Count > 0 ||
+        _useSectionUpperEnvelope = useSectionUpperEnvelope;
+        if (boundTimingOuterRelaxation && (useSectionUpperEnvelope || screenTemporalPrecedence || serviceWindows?.Windows.Count > 0 ||
             injectedNogoodCuts?.Count > 0 || precedenceTrustRegion is not null ||
             promotedMicroComponents?.Count > 0 || stationEventEdges?.Count > 0))
             throw new ArgumentException("Bound outer relaxation forbids local cuts, exact screening and prebuilt micro rows.");
@@ -660,16 +664,36 @@ public sealed class BasicMilpModelBuilder
         // 区间 headway 发生在区间起点侧，查表只需要起点站的出发/通过事件。
         // 起点站可能是列车始发站，此时 IncomingSectionName 为空是合法情况，不能据此判为数据错误。
 
-        int ddHeadway = MasterRouteDomainHeadwayProvider.ResolveLowerBound(
-            _instance, leadingStop, true, followingStop, true, sectionName, isOriginSide);
-        int dpHeadway = MasterRouteDomainHeadwayProvider.ResolveLowerBound(
-            _instance, leadingStop, true, followingStop, false, sectionName, isOriginSide);
-        int pdHeadway = MasterRouteDomainHeadwayProvider.ResolveLowerBound(
-            _instance, leadingStop, false, followingStop, true, sectionName, isOriginSide);
-        int ppHeadway = MasterRouteDomainHeadwayProvider.ResolveLowerBound(
-            _instance, leadingStop, false, followingStop, false, sectionName, isOriginSide);
+        return new HeadwayValues(Resolve(true, true), Resolve(true, false), Resolve(false, true), Resolve(false, false));
 
-        return new HeadwayValues(ddHeadway, dpHeadway, pdHeadway, ppHeadway);
+        /// <summary>Selects the requested envelope on this section side for the current pair of stop modes.</summary>
+        /// <param name="leadingIsStop">Whether the leading visit stops.</param>
+        /// <param name="followingIsStop">Whether the following visit stops.</param>
+        /// <returns>The directed separation in seconds.</returns>
+        int Resolve(bool leadingIsStop, bool followingIsStop) => _useSectionUpperEnvelope
+            ? SafeRouteDomainHeadwayResolver.ResolveUpperEnvelope(
+                GetLegalRoutes(leadingStop, leadingIsStop), GetLegalRoutes(followingStop, followingIsStop),
+                (leadingRouteId, followingRouteId) =>
+                    _instance.TryGetRouteHeadwayRule(leadingRouteId, followingRouteId, out var rule)
+                        ? rule!.MinHeadwaySeconds : null)
+            : MasterRouteDomainHeadwayProvider.ResolveLowerBound(
+                _instance, leadingStop, leadingIsStop, followingStop, followingIsStop, sectionName, isOriginSide);
+
+        /// <summary>Reuses the full visit-compatible route domain for each admissible mode and section side.</summary>
+        /// <param name="stop">Visit at the selected section side.</param>
+        /// <param name="isStop">Whether the visit stops.</param>
+        /// <returns>Routes whose track is legal for the entire visit in the requested mode.</returns>
+        IReadOnlyList<RouteRecord> GetLegalRoutes(TrainStopRecord stop, bool isStop)
+        {
+            var key = (stop.StopId, isStop, isOriginSide);
+            if (!_sectionRouteDomains.TryGetValue(key, out var routes))
+            {
+                routes = MasterRouteDomainHeadwayProvider.ResolveLegalSectionRoutes(_instance, stop, isStop, sectionName, isOriginSide);
+                _sectionRouteDomains.Add(key, routes);
+            }
+
+            return routes;
+        }
     }
 
     private HardEventBound EventBound(string stopId, StationEventSide side) =>

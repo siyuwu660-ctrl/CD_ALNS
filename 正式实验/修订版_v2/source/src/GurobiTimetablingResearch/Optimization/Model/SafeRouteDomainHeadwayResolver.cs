@@ -32,6 +32,29 @@ internal static class SafeRouteDomainHeadwayResolver
             leadingAllowedTracks,
             followingAllowedTracks).SafeLowerBoundSeconds;
 
+    /// <summary>Finds the largest recorded headway among the two legal directed route domains.</summary>
+    /// <param name="leadingRoutes">Legal routes for the leading event.</param>
+    /// <param name="followingRoutes">Legal routes for the following event.</param>
+    /// <param name="findRecordedHeadway">Looks up the original directed headway, or returns null for a missing entry.</param>
+    /// <returns>The maximum recorded number of seconds, or zero when no extra separation is recorded.</returns>
+    internal static int ResolveUpperEnvelope(
+        IReadOnlyList<RouteRecord> leadingRoutes,
+        IReadOnlyList<RouteRecord> followingRoutes,
+        Func<int, int, int?> findRecordedHeadway)
+    {
+        int maximum = 0;
+        foreach (RouteRecord leading in leadingRoutes)
+        foreach (RouteRecord following in followingRoutes)
+        {
+            if (findRecordedHeadway(leading.RouteId, following.RouteId) is int recorded)
+            {
+                maximum = Math.Max(maximum, recorded);
+            }
+        }
+
+        return maximum;
+    }
+
     internal static RouteDomainHeadwayAnalysis Analyze(
         IReadOnlyList<RouteRecord> leadingRoutes,
         IReadOnlyList<RouteRecord> followingRoutes,

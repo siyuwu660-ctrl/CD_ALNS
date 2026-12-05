@@ -252,6 +252,8 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
     {
         ArgumentNullException.ThrowIfNull(instance);
         ArgumentNullException.ThrowIfNull(snapshot);
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds,endpointOccupationSeconds);
+        snapshot=snapshot with {EndpointOccupationSeconds=endpointOccupationSeconds};
         void CheckBudget()
         {
             if(remaining is not null && remaining()<=0)
@@ -259,6 +261,9 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
         }
         CheckBudget();
         IReadOnlyList<MicroWitnessCertificate> activePatterns = patterns ?? [];
+        string expectedRuleVersion=MicroWitnessCertificate.CurrentRuleVersion(instance,endpointOccupationSeconds);
+        if (activePatterns.Any(pattern => !string.Equals(pattern.RuleVersion,expectedRuleVersion,StringComparison.Ordinal)))
+            throw new InvalidDataException("Station certificates do not match the original resource and endpoint occupation rules.");
         BasicMilpModel model = new BasicMilpModelBuilder(
             instance,
             neighborRadius: int.MaxValue,
@@ -489,7 +494,7 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
         }
         if (hasSolution)
         {
-            solution = MasterSolutionSnapshot.Capture(_model) with
+            solution = MasterSolutionSnapshot.Capture(_model,endpointOccupationSeconds:_reference.EndpointOccupationSeconds) with
             {
                 StopByStopId = new Dictionary<string, int>(_discreteState.StopByStopId, StringComparer.OrdinalIgnoreCase),
                 SectionPrecedenceByKey = new Dictionary<string, int>(_discreteState.SectionPrecedenceByKey, StringComparer.OrdinalIgnoreCase),
@@ -797,7 +802,7 @@ internal sealed class FixedDiscreteContinuousCoordinator : IDisposable
         int macroViolations = 0;
         if (hasSolution)
         {
-            solution = MasterSolutionSnapshot.Capture(_model) with
+            solution = MasterSolutionSnapshot.Capture(_model,endpointOccupationSeconds:_reference.EndpointOccupationSeconds) with
             {
                 StopByStopId = new Dictionary<string, int>(_discreteState.StopByStopId,
                     StringComparer.OrdinalIgnoreCase),

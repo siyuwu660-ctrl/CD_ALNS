@@ -37,13 +37,13 @@ internal static class ResourceTightSupport
     /// <param name="quotaControl">Whether proximity fills the expansion's sized slots.</param>
     /// <returns>The expanded local repair scope.</returns>
     internal static ResourceNeighborhood ExpandWithQuota(TimetablingInstance instance,MasterSolutionSnapshot snapshot,
-        ResourceNeighborhood core,IReadOnlyList<ResourceTightLink> links,int scale,Func<double>? remaining=null,bool fromReleasedEvents=false, bool quotaControl = false)
+        ResourceNeighborhood core,IReadOnlyList<ResourceTightLink> links,int scale,Func<double>? remaining=null,bool fromReleasedEvents=false, bool quotaControl = false, bool disableQuotaExpansion = false)
     {
         void CheckBudget() { if(remaining?.Invoke()<=0)throw new TimeoutException("Coupled blocking deadline expired."); }
         CheckBudget();
         if(scale is <1 or >3)throw new ArgumentOutOfRangeException(nameof(scale));
         var expanded=Expand(instance,core,links,scale,remaining,fromReleasedEvents);
-        if(links.Count==0)return expanded;
+        if(links.Count==0 || disableQuotaExpansion)return expanded;
         var support = QuotaAblation.Expand(instance, snapshot, expanded.FreeTimeStopIds.Concat(core.FreeStopIds),
             Math.Max(64,core.FreeStopIds.Count), Math.Max(new[]{12,20,32}[scale-1],
                 expanded.FreeTimeStopIds.Select(id=>instance.StopsById[id].TrainIndex).Distinct().Count()), remaining, quotaControl);

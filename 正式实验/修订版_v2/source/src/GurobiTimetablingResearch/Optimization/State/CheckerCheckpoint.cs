@@ -1,6 +1,7 @@
 // 检查点模型保存主问题快照、活动冲突边、轮次预算、自适应指标及已提升微观组件，是中断续跑的完整状态载体。
 // 存储层使用带版本的 JSON 信封区分格式演进，恢复工厂将旧版本字段归一为 CheckerResumeState 后再交给求解循环。
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using GurobiTimetablingResearch.Domain;
 
 namespace GurobiTimetablingResearch.Optimization;
@@ -217,12 +218,12 @@ public static class CheckerCheckpointStore
             CurrentSchemaVersion,
             instanceName,
             checkpoint.LastAcceptedIteration,
-            SnapshotEnvelope.From(checkpoint.Snapshot),
+            SnapshotEnvelope.From(checkpoint.Snapshot, checkpoint.EndpointOccupationSeconds),
             acceptedFingerprint,
             checkpoint.MicroConflictFingerprint,
             checkpoint.InitialReferenceSnapshot is null
                 ? null
-                : SnapshotEnvelope.From(checkpoint.InitialReferenceSnapshot),
+                : SnapshotEnvelope.From(checkpoint.InitialReferenceSnapshot, checkpoint.EndpointOccupationSeconds),
             initialReferenceFingerprint,
             checkpoint.SearchConfigurationFingerprint,
             checkpoint.CandidateUniverseFingerprint,
@@ -258,10 +259,10 @@ public static class CheckerCheckpointStore
             checkpoint.CoordinationStrategy,
             checkpoint.BestDiagnosticSolution is null
                 ? null
-                : SnapshotEnvelope.From(checkpoint.BestDiagnosticSolution),
+                : SnapshotEnvelope.From(checkpoint.BestDiagnosticSolution, checkpoint.EndpointOccupationSeconds),
             checkpoint.BestJointFeasibleSolution is null
                 ? null
-                : SnapshotEnvelope.From(checkpoint.BestJointFeasibleSolution),
+                : SnapshotEnvelope.From(checkpoint.BestJointFeasibleSolution, checkpoint.EndpointOccupationSeconds),
             checkpoint.PermanentMicroFeedback?.ToList() ?? []);
         ValidateV3Integrity(envelope);
         string temporaryPath = fullPath + $".tmp-{Guid.NewGuid():N}";
@@ -401,7 +402,7 @@ public static class CheckerCheckpointStore
         }
         CheckerCheckpoint legacy = new(
             envelope.LastAcceptedIteration,
-            envelope.Snapshot.ToSnapshot(),
+            envelope.Snapshot.ToSnapshot(envelope.EndpointOccupationSeconds),
             envelope.ActiveSectionEdges,
             envelope.ActiveStationEventEdges,
             envelope.AcceptedStructuralCandidateIds.ToHashSet(StringComparer.OrdinalIgnoreCase),
@@ -509,7 +510,7 @@ public static class CheckerCheckpointStore
         ValidateEdges(instance, envelope.ActiveSectionEdges, envelope.ActiveStationEventEdges);
         return new CheckerCheckpoint(
             envelope.LastAcceptedTransitionIndex,
-            envelope.AcceptedSnapshot.ToSnapshot(),
+            envelope.AcceptedSnapshot.ToSnapshot(envelope.EndpointOccupationSeconds),
             envelope.ActiveSectionEdges,
             envelope.ActiveStationEventEdges,
             envelope.AcceptedStructuralCandidateIds.ToHashSet(StringComparer.OrdinalIgnoreCase),
@@ -523,7 +524,7 @@ public static class CheckerCheckpointStore
             envelope.NormalDwellModelVersion ?? "normal-dwell-v1",
             envelope.CompatibilityWarnings ?? [],
             envelope.AdaptiveSingletonMode,
-            envelope.InitialReferenceSnapshot?.ToSnapshot(),
+            envelope.InitialReferenceSnapshot?.ToSnapshot(envelope.EndpointOccupationSeconds),
             envelope.InitialReferenceSnapshotFingerprint,
             envelope.AcceptedStateFingerprint,
             envelope.MicroConflictFingerprint,
@@ -545,8 +546,8 @@ public static class CheckerCheckpointStore
             envelope.LastWinnerQuality,
             envelope.StagnationScope,
             envelope.CoordinationStrategy,
-            envelope.BestDiagnosticSolution?.ToSnapshot(),
-            envelope.BestJointFeasibleSolution?.ToSnapshot(),
+            envelope.BestDiagnosticSolution?.ToSnapshot(envelope.EndpointOccupationSeconds),
+            envelope.BestJointFeasibleSolution?.ToSnapshot(envelope.EndpointOccupationSeconds),
             envelope.PermanentMicroFeedback ?? []);
     }
 
@@ -560,6 +561,12 @@ public static class CheckerCheckpointStore
         {
             throw new InvalidDataException($"Unsupported Checker checkpoint v3 format {envelope.FormatVersion}.");
         }
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(envelope.AcceptedSnapshot.EndpointOccupationSeconds,
+            envelope.EndpointOccupationSeconds);
+        foreach (SnapshotEnvelope? snapshot in new[] { envelope.InitialReferenceSnapshot, envelope.BestDiagnosticSolution,
+                     envelope.BestJointFeasibleSolution })
+            if (snapshot is not null)
+                StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds, envelope.EndpointOccupationSeconds);
         string actualAcceptedFingerprint = SnapshotFingerprint.Calculate(
             envelope.AcceptedSnapshot.ToSnapshot());
         if (!string.Equals(actualAcceptedFingerprint, envelope.AcceptedStateFingerprint,
@@ -805,9 +812,10 @@ public static class CheckerCheckpointStore
         TimetableSolutionRole SolutionRole = TimetableSolutionRole.WorkingSolution,
         OptimizationBoundReport? BoundReport = null,
         List<VerifiedMicroAssignmentWitness>? VerifiedMicroAssignments = null,
-        List<TrackOrderWitness>? TrackOrders = null)
+        List<TrackOrderWitness>? TrackOrders = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? EndpointOccupationSeconds = null)
     {
-        internal static SnapshotEnvelope From(MasterSolutionSnapshot snapshot) => new(
+        internal static SnapshotEnvelope From(MasterSolutionSnapshot snapshot, int? endpointOccupationSeconds = null) => new(
             snapshot.ObjectiveValue,
             new Dictionary<string, double>(snapshot.ArrivalSecondsByStopId, StringComparer.OrdinalIgnoreCase),
             new Dictionary<string, double>(snapshot.DepartureSecondsByStopId, StringComparer.OrdinalIgnoreCase),
@@ -821,9 +829,11 @@ public static class CheckerCheckpointStore
             snapshot.BusinessObjective,
             snapshot.SolutionRole,
             snapshot.BoundReport,
-            snapshot.VerifiedMicroAssignments?.ToList() ?? [], snapshot.TrackOrders?.ToList());
+            snapshot.VerifiedMicroAssignments?.ToList() ?? [], snapshot.TrackOrders?.ToList(), endpointOccupationSeconds.HasValue
+                ? StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds, endpointOccupationSeconds)
+                : snapshot.EndpointOccupationSeconds);
 
-        internal MasterSolutionSnapshot ToSnapshot() => new(
+        internal MasterSolutionSnapshot ToSnapshot(int? checkpointEndpointOccupationSeconds = null) => new(
             ObjectiveValue,
             new Dictionary<string, double>(ArrivalSecondsByStopId, StringComparer.OrdinalIgnoreCase),
             new Dictionary<string, double>(DepartureSecondsByStopId, StringComparer.OrdinalIgnoreCase),
@@ -837,6 +847,8 @@ public static class CheckerCheckpointStore
             BusinessObjective,
             SolutionRole,
             BoundReport,
-            VerifiedMicroAssignments ?? [], TrackOrders: TrackOrders);
+            VerifiedMicroAssignments ?? [], TrackOrders: TrackOrders, EndpointOccupationSeconds: checkpointEndpointOccupationSeconds.HasValue
+                ? StationEndpointOccupationPolicy.ResolveSavedSeconds(EndpointOccupationSeconds, checkpointEndpointOccupationSeconds)
+                : EndpointOccupationSeconds);
     }
 }

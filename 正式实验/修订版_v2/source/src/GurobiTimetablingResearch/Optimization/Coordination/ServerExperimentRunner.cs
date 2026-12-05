@@ -24,11 +24,18 @@ internal static class ServerExperimentRunner
             if (args.SequenceEqual(new[] { "--server-package", "--license-check" })) return ProbeLicense();
             if (args.SequenceEqual(new[] { "--server-package", "--quota-selftest" })) return CheckQuotaControl();
             bool checkOnly = args.Contains("--check-only", StringComparer.Ordinal);
-            string[] keys = ["--method", "--dataset", "--output", "--total", "--reserve", "--macro", "--bound", "--seed", "--quota-mode"];
+            string[] keys = ["--method", "--dataset", "--output", "--total", "--reserve", "--macro", "--bound", "--seed", "--quota-mode", "--endpoint-occupation-seconds", "--workers", "--threads", "--repair-rounds-cap"];
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
+            HashSet<string> variants = new(StringComparer.Ordinal);
+            string[] comparisonFlags = ["--disable-quota-expansion", "--disable-global-retiming", "--random-train-neighborhood"];
             foreach (string arg in args.Skip(1))
             {
                 if (arg == "--check-only") continue;
+                if (comparisonFlags.Contains(arg))
+                {
+                    if (!variants.Add(arg)) throw new ArgumentException("Duplicate package argument: " + arg);
+                    continue;
+                }
                 int separator = arg.IndexOf('=');
                 if (separator < 1 || !keys.Contains(arg[..separator]) || !values.TryAdd(arg[..separator], arg[(separator + 1)..]))
                     throw new ArgumentException("Unexpected or duplicate package argument: " + arg);
@@ -39,7 +46,7 @@ internal static class ServerExperimentRunner
 
             string method = Required("--method");
             string mode = Required("--quota-mode");
-            if (method is not ("alns" or "mip" or "lbbd") || mode is not ("guided" or "control") || (mode == "control" && method != "alns"))
+            if (method is not ("alns" or "mip" or "lbbd" or "sequential") || mode is not ("guided" or "control") || (mode == "control" && method != "alns"))
                 throw new ArgumentException("Invalid method or quota comparison mode.");
             string input = Path.GetFullPath(Required("--dataset"));
             string output = Path.GetFullPath(Required("--output"));
@@ -48,7 +55,15 @@ internal static class ServerExperimentRunner
             int macro = Number("--macro");
             int bound = Number("--bound");
             int seed = Number("--seed");
-            if (total <= 0 || reserve <= 0 || macro <= 0 || macro + reserve >= total || bound > total || seed > 4)
+            bool disableQuota=variants.Contains("--disable-quota-expansion"), disableRetiming=variants.Contains("--disable-global-retiming"),
+                randomTrain=variants.Contains("--random-train-neighborhood");
+            ResourceLnsRunner.ValidateAblations(method=="alns",mode=="control",disableQuota,disableRetiming,randomTrain);
+            int workers=RuntimeProvenance.ParseWorkers(args);
+            int threads=values.ContainsKey("--threads")?Number("--threads"):4;
+            int endpointSeconds=StationEndpointOccupationPolicy.ParseSeconds(values.GetValueOrDefault("--endpoint-occupation-seconds","0"),"--endpoint-occupation-seconds");
+            int roundsCap=values.ContainsKey("--repair-rounds-cap")?Number("--repair-rounds-cap"):3;
+            if (total <= 0 || reserve <= 0 || macro <= 0 || (long)macro + reserve >= total || bound > total || seed > 2_000_000_000 ||
+                threads<1 || method=="alns" && threads!=4 || roundsCap is <0 or >3 || method!="sequential" && values.ContainsKey("--repair-rounds-cap"))
                 throw new ArgumentException("Invalid package experiment budgets or seed.");
 
             var clock = Stopwatch.StartNew();
@@ -62,7 +77,9 @@ internal static class ServerExperimentRunner
                     throw new InvalidDataException("Static visit or time contradictions in " + instance.Meta.InstanceName);
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
-                    method, mode, total, reserve, macro, bound, seed, threads = 4,
+                    method, mode, total, reserve, macro, bound, seed, threads, endpointOccupationSeconds=endpointSeconds,
+                    disableQuotaExpansion=disableQuota,disableGlobalRetiming=disableRetiming,neighborhoodMode=randomTrain?"RandomTrainBaseline":"ConflictDriven",
+                    runtimeProvenance=RuntimeProvenance.Capture(workers,threads),
                     caseName = instance.Meta.InstanceName, trains = instance.Trains.Count,
                     stations = instance.Stations.Count, stationQuotas = instance.StationStopQuotaRules.Count,
                     licenseChecked = false
@@ -81,23 +98,34 @@ internal static class ServerExperimentRunner
                 case "alns":
                     var result = JhFromZeroRunner.Solve(instance, new(output, remaining, macro, reserve, seed,
                         BoundTotalSeconds: bound, UseAlns: true, ImproveQuality: true, GuideFeasibilitySpan: true,
-                        QuotaControl: mode == "control"));
+                        QuotaControl: mode == "control", EndpointOccupationSeconds:endpointSeconds,
+                        DisableQuotaExpansion:disableQuota,DisableGlobalRetiming:disableRetiming,RandomTrainNeighborhood:randomTrain,Workers:workers));
                     status = result.Status;
                     joint = result.Joint?.JointFeasible == true;
                     break;
                 case "mip":
-                    var mip = DirectJointMipRunner.Solve(instance, new(output, remaining, reserve, seed, Threads: 4));
+                    var mip = DirectJointMipRunner.Solve(instance, new(output, remaining, reserve, seed, Threads:threads,EndpointOccupationSeconds:endpointSeconds,Workers:workers));
                     status = mip.Status;
                     joint = mip.JointFeasible;
                     break;
+                case "sequential":
+                    var sequential = SequentialUpperEnvelopeRunner.Solve(instance,
+                        new(output, remaining, macro, roundsCap, seed, threads, workers, endpointSeconds));
+                    status = sequential.Status;
+                    joint = sequential.JointFeasible;
+                    break;
                 default:
                     var lbbd = CormanLbbdRunner.Solve(instance, new(output, remaining, remaining - reserve,
-                        remaining, Seed: seed, Threads: 4, SpanFirst: true));
+                        remaining, Seed:seed, Threads:threads, SpanFirst:true, EndpointOccupationSeconds:endpointSeconds, Workers:workers));
                     status = lbbd.Status;
                     joint = lbbd.JointFeasible;
                     break;
             }
-            Console.WriteLine(JsonSerializer.Serialize(new { method, mode, status, joint, seconds = clock.Elapsed.TotalSeconds }));
+            var serverSummary=new { method,mode,status,joint,seconds=clock.Elapsed.TotalSeconds,seed,endpointOccupationSeconds=endpointSeconds,
+                disableQuotaExpansion=disableQuota,disableGlobalRetiming=disableRetiming,neighborhoodMode=randomTrain?"RandomTrainBaseline":"ConflictDriven",
+                runtimeProvenance=RuntimeProvenance.Capture(workers,threads) };
+            Stages45Runner.Write(output,"server_run_summary.json",serverSummary);
+            Console.WriteLine(JsonSerializer.Serialize(serverSummary));
             return status.StartsWith("Error", StringComparison.OrdinalIgnoreCase) ? 1 : joint ? 0 : 2;
         }
         catch (Exception exception)

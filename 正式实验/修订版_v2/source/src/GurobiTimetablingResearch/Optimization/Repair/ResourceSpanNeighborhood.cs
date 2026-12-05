@@ -14,7 +14,7 @@ internal static class ResourceSpanNeighborhood
     /// <param name="quotaControl">Whether ordinary proximity fills the quota expansion's sized slots.</param>
     /// <returns>Released times and stop decisions for the local repair.</returns>
     internal static ResourceNeighborhood Select(TimetablingInstance instance,MasterSolutionSnapshot snapshot,int round,int stagnation,
-        Func<double>? remaining=null,bool? allowStopChanges=null, bool quotaControl = false)
+        Func<double>? remaining=null,bool? allowStopChanges=null, bool quotaControl = false, bool disableQuotaExpansion = false)
     {
         if(round<1 || stagnation<0) throw new ArgumentOutOfRangeException(nameof(round));
         void CheckBudget() { if(remaining?.Invoke()<=0) throw new TimeoutException("LNS quality neighborhood deadline expired."); }
@@ -64,10 +64,13 @@ internal static class ResourceSpanNeighborhood
             var targets=events.Where(id=>domains[id].Lower==0 && domains[id].Upper==1)
                 .OrderBy(id=>id,StringComparer.Ordinal).Take(64).ToHashSet(StringComparer.OrdinalIgnoreCase);
             freeStops.UnionWith(targets);
-            var support = QuotaAblation.Expand(instance, snapshot, events, 64, Math.Max(trainLimit, trains.Count), remaining, quotaControl);
-            quotaExpansion = support;
-            freeStops.UnionWith(support.FreeStopIds);events.UnionWith(support.FreeTimeStopIds);
-            trains.UnionWith(support.FreeTimeStopIds.Select(id=>instance.StopsById[id].TrainIndex));
+            if (!disableQuotaExpansion)
+            {
+                var support = QuotaAblation.Expand(instance, snapshot, events, 64, Math.Max(trainLimit, trains.Count), remaining, quotaControl);
+                quotaExpansion = support;
+                freeStops.UnionWith(support.FreeStopIds);events.UnionWith(support.FreeTimeStopIds);
+                trains.UnionWith(support.FreeTimeStopIds.Select(id=>instance.StopsById[id].TrainIndex));
+            }
             events.UnionWith(freeStops);
             // Let quota compensators propagate times along the same train, not just at an isolated stop.
             foreach(var train in instance.Trains.Where(t=>t.OrderedStops.Any(s=>freeStops.Contains(s.StopId))))

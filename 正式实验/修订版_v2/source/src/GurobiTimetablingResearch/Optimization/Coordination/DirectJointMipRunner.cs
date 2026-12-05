@@ -7,9 +7,11 @@ using GurobiTimetablingResearch.IO;
 
 namespace GurobiTimetablingResearch.Optimization;
 
-internal sealed record DirectJointMipOptions(string OutputDirectory,double TotalSeconds=43200,double ReserveSeconds=600,int Seed=0,int Threads=4);
+internal sealed record DirectJointMipOptions(string OutputDirectory,double TotalSeconds=43200,double ReserveSeconds=600,int Seed=0,int Threads=4,
+    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds,int Workers=1);
 internal sealed record DirectJointMipResult(string Status,bool JointFeasible,double Seconds,ServiceObjectiveVector? Objective,
-    double? LowerBoundSeconds,ResourceSpanGapReport SpanGap,int NativeStatus,bool PrimaryOptimal,string BoundScope,double? ExactModelLowerBoundSeconds)
+    double? LowerBoundSeconds,ResourceSpanGapReport SpanGap,int NativeStatus,bool PrimaryOptimal,string BoundScope,double? ExactModelLowerBoundSeconds,
+    [property: System.Text.Json.Serialization.JsonPropertyName("runtimeProvenance")] RuntimeProvenance RuntimeProvenance)
 {
     /// <summary>Business comparator key for the accepted timetable in the summary.</summary>
     public object? ObjectiveSelectionKey => ResourceSpanObjectivePolicy.SummaryKey(Objective);
@@ -25,7 +27,8 @@ internal static class DirectJointMipRunner
         double Number(string key,double fallback)=>args.SingleOrDefault(a=>a.StartsWith(key,StringComparison.Ordinal)) is string a?double.Parse(a[key.Length..],CultureInfo.InvariantCulture):fallback;
         var instance=new NormalizedDatasetLoader().Load(Path.GetFullPath(Need("--dataset=")));
         var result=Solve(instance,new(Need("--direct-output="),Number("--direct-total=",43200),Number("--direct-reserve=",600),
-            checked((int)Number("--direct-seed=",0)),checked((int)Number("--direct-threads=",4))));
+            checked((int)Number("--direct-seed=",0)),checked((int)Number("--direct-threads=",4)),
+            CheckerEndpointOccupationArgumentParser.Parse(args),RuntimeProvenance.ParseWorkers(args)));
         Console.WriteLine(JsonSerializer.Serialize(result));return result.JointFeasible?0:2;
     }
 
@@ -41,6 +44,7 @@ internal static class DirectJointMipRunner
         if(!double.IsFinite(options.TotalSeconds) || !double.IsFinite(options.ReserveSeconds) || options.TotalSeconds<=0 ||
             options.ReserveSeconds<0 || options.ReserveSeconds>=options.TotalSeconds || options.Threads<1 || options.Seed<0)
             throw new ArgumentException("Invalid direct model budget/options");
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(null,options.EndpointOccupationSeconds);
         string output=Path.GetFullPath(options.OutputDirectory);
         if(Directory.Exists(output) || File.Exists(output))throw new IOException("Refusing to overwrite a direct MIP experiment");
         Directory.CreateDirectory(output);var clock=Stopwatch.StartNew();
@@ -55,12 +59,14 @@ internal static class DirectJointMipRunner
         Write("configuration.json",new {options,instance.Meta,policy,fromOriginalData=true,importedSnapshot=false,
             objective="GlobalSpan_ServicePenalty_RunningSupplement_Lexicographic",boundScope=BoundScope,
             solverParameters=new {method=LowMemoryMipPolicy.DualSimplexMethod,threads=options.Threads},
-            completeMacro=true,completeStationDomains=true,endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds,softMicroConstraints=false,
+            completeMacro=true,completeStationDomains=true,endpointOccupationSeconds=options.EndpointOccupationSeconds,softMicroConstraints=false,
+            runtimeProvenance=RuntimeProvenance.Capture(options.Workers,options.Threads),
             budgetScope="Total wall clock including construction and strict verification; reserve deducted before search"});
         DirectJointMipResult Finish(string status,bool joint=false)
         {
             var gap=ResourceSpanGapReport.Calculate(joint?objective?.GlobalSpanSeconds:null,lower,0);
-            var result=new DirectJointMipResult(status,joint,clock.Elapsed.TotalSeconds,objective,lower,gap,native,primaryOptimal,BoundScope,exactLower);
+            var result=new DirectJointMipResult(status,joint,clock.Elapsed.TotalSeconds,objective,lower,gap,native,primaryOptimal,BoundScope,exactLower,
+                RuntimeProvenance.Capture(options.Workers,options.Threads));
             Write("summary.json",result);Progress("Finished",result);return result;
         }
         DirectJointMipResult VerifyRetainedCandidate()
@@ -76,7 +82,8 @@ internal static class DirectJointMipRunner
                 if (Remaining() <= 0) break;
                 MasterSolutionSnapshot candidate = phaseCandidate.Snapshot;
                 var proof = Stages45JointVerifier.Verify(instance, candidate, policy, Remaining, Math.Min(120, Remaining()),
-                    output, verificationRound++, promotionSlots: 0, preferredAssignments: candidate.VerifiedMicroAssignments);
+                    output, verificationRound++, promotionSlots: 0, preferredAssignments: candidate.VerifiedMicroAssignments,
+                    endpointOccupationSeconds: options.EndpointOccupationSeconds);
                 verificationStatus = proof.Status;
                 if (!proof.JointFeasible || proof.Canonical is null || proof.Readback?.Passed != true) continue;
 
@@ -99,7 +106,8 @@ internal static class DirectJointMipRunner
             var model=master.Model;model.Update();
             var expressions=new Dictionary<string,GRBLinExpr>(StringComparer.Ordinal);
             for(int i=0;i<model.NumObj;i++){model.Set(GRB.IntParam.ObjNumber,i);expressions.Add(model.ObjNName,model.GetObjective(i));}
-            var augmentations=AddCompleteMicro(master,SearchRemaining,(station,count)=>Progress("BuildingCompleteStationMicro",new {station,completedStations=count}));
+            var augmentations=AddCompleteMicro(master,SearchRemaining,(station,count)=>Progress("BuildingCompleteStationMicro",new {station,completedStations=count}),
+                options.EndpointOccupationSeconds);
             model.Update();
             Write("model.json",new {variables=model.NumVars,rows=model.NumConstrs,integers=model.NumIntVars,
                 stations=augmentations.Count,alternatives=augmentations.Sum(a=>a.AlternativeCount),buildSeconds=clock.Elapsed.TotalSeconds,
@@ -155,7 +163,7 @@ internal static class DirectJointMipRunner
                         nativeStatus=native,nativePrimaryOptimal=primaryOptimal,scope=BoundScope,closedQuotaRecountRequired=true,seconds=clock.Elapsed.TotalSeconds});
                 }
                 if(!master.HasIncumbentSolution)break;
-                MasterSolutionSnapshot candidate = MasterSolutionSnapshot.Capture(master);
+                MasterSolutionSnapshot candidate = MasterSolutionSnapshot.Capture(master,endpointOccupationSeconds:options.EndpointOccupationSeconds);
                 string fingerprint=SnapshotFingerprint.Calculate(candidate);
                 var assignments=augmentations.SelectMany(a=>a.CaptureSelectedAlternatives()).Select(a=>new VerifiedMicroAssignmentWitness(
                     a.StationName,a.RequirementId,a.TrainIndex,a.IsStop!.Value,a.TrackName,a.IncomingRouteId,a.OutgoingRouteId,
@@ -193,7 +201,8 @@ internal static class DirectJointMipRunner
         }
     }
 
-    internal static IReadOnlyList<StationMicroRepairAugmentation> AddCompleteMicro(BasicMilpModel model,Func<double> remaining,Action<string,int>? progress=null)
+    internal static IReadOnlyList<StationMicroRepairAugmentation> AddCompleteMicro(BasicMilpModel model,Func<double> remaining,Action<string,int>? progress=null,
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
     {
         var instance=model.Instance;List<StationMicroRepairAugmentation> result=[];
         model.Model.Update();
@@ -207,7 +216,7 @@ internal static class DirectJointMipRunner
                 foreach(bool mode in new[]{false,true}.Where(m=>(m?1:0)>=variable.LB && (m?1:0)<=variable.UB))
                     requirements.Add(StationLevelMicroFeasibilitySlave.BuildRequirementForMode(instance,train,stop,mode,0,0));
             }
-            result.Add(StationMicroRepairModelAugmenter.Apply(model,requirements,StationEndpointOccupationPolicy.DefaultSeconds,variablePrefix:"direct_station_"+result.Count,
+            result.Add(StationMicroRepairModelAugmenter.Apply(model,requirements,endpointOccupationSeconds,variablePrefix:"direct_station_"+result.Count,
                 remaining:remaining));
         }
         return result;

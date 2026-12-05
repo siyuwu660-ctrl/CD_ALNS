@@ -60,9 +60,10 @@ internal static class QuotaDependencySupport
     /// <param name="maxTrains">Maximum number of released trains.</param>
     /// <param name="maxNodes">Maximum number of quota row visits.</param>
     /// <param name="remaining">Optional remaining construction budget in seconds.</param>
+    /// <param name="allowedTrains">Optional train domain of a preselected random neighborhood.</param>
     /// <returns>Selected visit IDs, quota rows and bounded-expansion evidence.</returns>
     internal static QuotaDependencyExpansion Expand(TimetablingInstance instance,MasterSolutionSnapshot snapshot,
-        IEnumerable<string> seedStopIds,int maxStops=64,int maxTrains=32,int maxNodes=40000,Func<double>? remaining=null)
+        IEnumerable<string> seedStopIds,int maxStops=64,int maxTrains=32,int maxNodes=40000,Func<double>? remaining=null,IReadOnlySet<int>? allowedTrains=null)
     {
         var rows=Analyze(instance,snapshot);var domains=StructuralStopDomains.Build(instance);
         bool needsReplacement = false;
@@ -72,6 +73,7 @@ internal static class QuotaDependencySupport
         {
             if(times.Contains(id)) return false;
             int train=instance.StopsById[id].TrainIndex;
+            if (allowedTrains is not null && !allowedTrains.Contains(train)) return false;
             if(times.Count>=maxStops || !trains.Contains(train) && trains.Count>=maxTrains){bounded=true;return false;}
             times.Add(id);trains.Add(train);
             if(domains[id].Lower==0 && domains[id].Upper==1)stops.Add(id);

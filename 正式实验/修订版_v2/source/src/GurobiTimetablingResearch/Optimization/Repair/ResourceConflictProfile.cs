@@ -33,6 +33,7 @@ internal sealed record ResourceConflictProfile(IReadOnlyDictionary<string,Resour
 
     /// <summary>Instance owning the static route, track and headway data of the cached stations.</summary>
     internal TimetablingInstance? Instance { get; init; }
+    internal int EndpointOccupationSeconds { get; init; }
 }
 
 internal static class ResourceConflictProfiler
@@ -45,12 +46,15 @@ internal static class ResourceConflictProfiler
     /// <param name="preferred">Optional resource choices supplied by a repair for the candidate timetable.</param>
     /// <returns>Station results and deterministic conflict guidance for the stations reached within the budget.</returns>
     internal static ResourceConflictProfile Evaluate(TimetablingInstance instance,MasterSolutionSnapshot snapshot,
-        Func<double> remaining,ResourceConflictProfile? previous=null,IReadOnlyList<LocalMicroRepairSelectedAlternative>? preferred=null)
+        Func<double> remaining,ResourceConflictProfile? previous=null,IReadOnlyList<LocalMicroRepairSelectedAlternative>? preferred=null,
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
     {
         Dictionary<string,ResourceStationProfile> stations=new(StringComparer.OrdinalIgnoreCase);
         var trainById=instance.Trains.ToDictionary(t=>t.TrainIndex);
         var groups=instance.TrainStops.GroupBy(s=>s.StationName,StringComparer.OrdinalIgnoreCase).ToArray();
-        var previousStations = ReferenceEquals(previous?.Instance, instance) ? previous?.Stations : null;
+        _ = StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds, endpointOccupationSeconds);
+        var previousStations = ReferenceEquals(previous?.Instance, instance) && previous?.EndpointOccupationSeconds == endpointOccupationSeconds
+            ? previous?.Stations : null;
         var ordersByStation = (snapshot.TrackOrders ?? []).Where(order => !string.IsNullOrWhiteSpace(order?.StationId))
             .ToLookup(order => order.StationId, StringComparer.OrdinalIgnoreCase);
         var choicesByStation = preferred?.ToLookup(choice => choice.StationName, StringComparer.OrdinalIgnoreCase);
@@ -75,7 +79,7 @@ internal static class ResourceConflictProfiler
             }
             else
             {
-                assignmentRequirements = BuildStationRequirements(instance, snapshot, group, trainById);
+                assignmentRequirements = BuildStationRequirements(instance, snapshot, group, trainById, endpointOccupationSeconds);
                 domains = assignmentRequirements.Select(StationRouteTrackAssignmentSolver.BuildAlternatives).ToArray();
                 sectionKeyCandidates = CollectSectionOrderKeys(domains);
             }
@@ -106,7 +110,7 @@ internal static class ResourceConflictProfiler
                 continue;
             }
 
-            assignmentRequirements ??= BuildStationRequirements(instance, snapshot, group, trainById);
+            assignmentRequirements ??= BuildStationRequirements(instance, snapshot, group, trainById, endpointOccupationSeconds);
             var trackIndex = new TrackOrderIndex(physical);
             assignmentRequirements = assignmentRequirements.Select(requirement => requirement with
             {
@@ -215,7 +219,8 @@ internal static class ResourceConflictProfiler
         return new(stations,all,all.Sum(c=>c.Seconds)+missing,unknown,stations.Count==groups.Length && remaining()>0)
         {
             Instance = instance,
-            StationCacheHits = cacheHits
+            StationCacheHits = cacheHits,
+            EndpointOccupationSeconds = endpointOccupationSeconds
         };
     }
 
@@ -226,10 +231,10 @@ internal static class ResourceConflictProfiler
     /// <param name="trainById">Train lookup used to resolve the outgoing section from the next visit.</param>
     /// <returns>Assignment requirements without snapshot order state.</returns>
     private static StationAssignmentRequirement[] BuildStationRequirements(TimetablingInstance instance, MasterSolutionSnapshot snapshot,
-        IEnumerable<TrainStopRecord> stops, IReadOnlyDictionary<int, TrainRecord> trainById) =>
+        IEnumerable<TrainStopRecord> stops, IReadOnlyDictionary<int, TrainRecord> trainById, int endpointOccupationSeconds) =>
         stops.Select(stop => AssignmentRequirement(StationLevelMicroFeasibilitySlave.BuildRequirementForMode(
             instance, trainById[stop.TrainIndex], stop, snapshot.StopByStopId[stop.StopId] == 1,
-            snapshot.ArrivalSecondsByStopId[stop.StopId], snapshot.DepartureSecondsByStopId[stop.StopId]))).ToArray();
+            snapshot.ArrivalSecondsByStopId[stop.StopId], snapshot.DepartureSecondsByStopId[stop.StopId]), endpointOccupationSeconds)).ToArray();
 
     /// <summary>Finds the precedence keys the selected alternatives could query for same-side shared sections.</summary>
     /// <param name="domains">Ordinary station alternatives after route and track filtering.</param>
@@ -276,10 +281,11 @@ internal static class ResourceConflictProfiler
     /// <returns>A hexadecimal SHA-256 identity.</returns>
     private static string Hash<T>(T data) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(data)));
 
-    internal static StationAssignmentRequirement AssignmentRequirement(StationMicroRequirement requirement)
+    internal static StationAssignmentRequirement AssignmentRequirement(StationMicroRequirement requirement,
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
     {
         var occupation=StationEndpointOccupationPolicy.Resolve(requirement.StopRole,requirement.IsStop,
-            requirement.ArrivalSeconds,requirement.DepartureSeconds,StationEndpointOccupationPolicy.DefaultSeconds,0,86400);
+            requirement.ArrivalSeconds,requirement.DepartureSeconds,endpointOccupationSeconds,0,86400);
         return new(requirement.StopId,requirement.TrainIndex,requirement.IsStop,requirement.ArrivalSeconds,
             requirement.DepartureSeconds,occupation.StartSeconds,occupation.EndSeconds,requirement.IncomingRoutes,
             requirement.OutgoingRoutes,requirement.FeasibleTracks);

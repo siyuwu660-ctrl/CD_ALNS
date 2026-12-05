@@ -49,8 +49,10 @@ internal sealed record CormanStationProblem(string Station,CormanProblem Problem
 internal static class CormanStationAdapter
 {
     internal static CormanStationProblem Build(TimetablingInstance instance,MasterSolutionSnapshot snapshot,string station,
-        Func<bool> withinBudget,int maximumArcs=2_000_000)
+        Func<bool> withinBudget,int maximumArcs=2_000_000,
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
     {
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds,endpointOccupationSeconds);
         var builder=new CormanProblemBuilder();Dictionary<int,CormanEventBinding> events=[];
         Dictionary<int,CormanBoundary> boundaries=[];Dictionary<string,int> modes=new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string,(int Arrival,int Departure)> nodeByStop=new(StringComparer.OrdinalIgnoreCase);
@@ -156,9 +158,10 @@ internal static class CormanStationAdapter
             var nodes=nodeByStop[req.StopId];
             return req.StopRole switch
             {
-                TrainStopRole.Origin=>(nodes.Departure,0,nodes.Departure,0),
-                TrainStopRole.Destination=>(nodes.Arrival,0,nodes.Arrival,0),
-                _=>(nodes.Arrival,0,nodes.Departure,0)
+                TrainStopRole.Origin => (nodes.Departure, req.IsStop ? -endpointOccupationSeconds : 0, nodes.Departure, 0),
+                TrainStopRole.Destination => (nodes.Arrival, 0, nodes.Arrival, req.IsStop ? endpointOccupationSeconds : 0),
+                _ when !req.IsStop => (nodes.Arrival, 0, nodes.Arrival, 0),
+                _ => (nodes.Arrival, 0, nodes.Departure, 0)
             };
         }
     }

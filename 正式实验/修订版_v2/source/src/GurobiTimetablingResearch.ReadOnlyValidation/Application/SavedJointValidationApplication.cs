@@ -28,8 +28,14 @@ internal static class SavedJointValidationApplication
         }
         if (!options.TryGetValue("--dataset", out string? dataset) || !options.TryGetValue("--snapshot", out string? snapshot))
             throw new ValidationCliException("Standalone validation requires --dataset and --snapshot.");
-        if (!int.TryParse(options.GetValueOrDefault("--endpoint-occupation-seconds", "0"), NumberStyles.None, CultureInfo.InvariantCulture,
-                out int endpointSeconds) || endpointSeconds > 86400 ||
+        int? endpointOverride = null;
+        if (options.TryGetValue("--endpoint-occupation-seconds", out string? endpointText))
+        {
+            if (!int.TryParse(endpointText, NumberStyles.None, CultureInfo.InvariantCulture, out int duration) || duration > 86400)
+                throw new ValidationCliException("Invalid endpoint duration.");
+            endpointOverride = duration;
+        }
+        if (
             !double.TryParse(options.GetValueOrDefault("--running-time-supplement-ratio", "0.05"), NumberStyles.Float, CultureInfo.InvariantCulture,
                 out double ratio) || !double.IsFinite(ratio) || ratio < 0)
             throw new ValidationCliException("Invalid endpoint duration or runtime supplement ratio.");
@@ -37,6 +43,7 @@ internal static class SavedJointValidationApplication
         TimetablingInstance instance = new NormalizedDatasetLoader().Load(dataset);
         byte[] bytes = File.ReadAllBytes(snapshot);
         ReadOnlyCandidate candidate = CandidateCheckpointReader.ReadSavedJoint(bytes, instance.Meta.InstanceName);
+        int endpointSeconds = endpointOverride ?? candidate.EndpointOccupationSeconds ?? 0;
         CandidateCompletenessResult completeness = CandidateCompletenessValidator.Validate(instance, candidate);
         string fingerprint = candidate.ComputeCanonicalFingerprint();
         bool identity = candidate.AdmittedTrainIndices.Order().SequenceEqual(instance.Trains.Select(t => t.TrainIndex).Order()) &&
@@ -44,7 +51,12 @@ internal static class SavedJointValidationApplication
                 string.Equals(witness.CandidateSnapshotFingerprint, fingerprint, StringComparison.OrdinalIgnoreCase));
         const double tolerance = TimetableTimePolicy.NumericToleranceSeconds;
         List<ValidationFinding> findings = [];
-        if (completeness.IsComplete)
+        bool endpointMatches = !candidate.EndpointOccupationSeconds.HasValue || candidate.EndpointOccupationSeconds == endpointSeconds;
+        if (!endpointMatches)
+            findings.Add(new("ENDPOINT_OCCUPATION_MISMATCH", "EVIDENCE", "ERROR", "endpointOccupationSeconds",
+                "Saved standalone snapshot", candidate.EndpointOccupationSeconds.ToString()!, endpointSeconds.ToString(CultureInfo.InvariantCulture),
+                null, "$.endpointOccupationSeconds", "The requested endpoint occupation differs from the saved contract."));
+        if (completeness.IsComplete && endpointMatches)
         {
             SectionRelationshipAnalysis section = SectionRelationshipValidator.Analyze(instance, candidate, tolerance, endpointSeconds);
             findings.AddRange(section.Findings);
@@ -59,8 +71,9 @@ internal static class SavedJointValidationApplication
         bool passed = conclusion == ValidationConclusion.VALIDATED_FEASIBLE;
         Console.WriteLine(JsonSerializer.Serialize(new
         {
-            passed, snapshotSha256 = Convert.ToHexString(SHA256.HashData(bytes)), fingerprint, identity,
+            passed, endpointOccupationSeconds = endpointSeconds, snapshotSha256 = Convert.ToHexString(SHA256.HashData(bytes)), fingerprint, identity,
             instanceName = instance.Meta.InstanceName, complete, conclusion = conclusion.ToString(),
+            runtimeProvenance = RuntimeProvenance.Capture(),
             incomplete = completeness.Rows.Where(row => row.Kind != "MATCHED"), findings
         }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
         return ValidationConclusionClassifier.ExitCode(conclusion);

@@ -1,4 +1,5 @@
 using Gurobi;
+using GurobiTimetablingResearch.Domain;
 using GurobiTimetablingResearch.IO;
 using System.Diagnostics;
 using System.Globalization;
@@ -16,12 +17,14 @@ internal static class StrengthenedSpanBoundRunner
             int at=arg.IndexOf('=');
             if(at<1 || !values.TryAdd(arg[..at],arg[(at+1)..]))throw new ArgumentException("Malformed/duplicate argument");
         }
-        string[] allowed=["--dataset","--bound-output","--bound-total","--bound-threads","--bound-memory-gb"];
+        string[] allowed=["--dataset","--bound-output","--bound-total","--bound-threads","--bound-memory-gb","--endpoint-occupation-seconds","--workers"];
         if(values.Keys.Except(allowed).Any())throw new ArgumentException("No local fixing, incumbent or positive-gap stopping options accepted");
         string Need(string k)=>values.GetValueOrDefault(k)??throw new ArgumentException("Missing "+k);
         double Number(string k,double d)=>values.TryGetValue(k,out var s)?double.Parse(s,CultureInfo.InvariantCulture):d;
         double budget=Number("--bound-total",43200),memory=Number("--bound-memory-gb",6);
         int threads=checked((int)Number("--bound-threads",2));
+        int workers=RuntimeProvenance.ParseWorkers(args);
+        int endpointSeconds=CheckerEndpointOccupationArgumentParser.Parse(args,"--endpoint-occupation-seconds=");
         if(!double.IsFinite(budget)||budget<=0||!double.IsFinite(memory)||memory<=0||threads<1)throw new ArgumentException("Invalid resource budget");
         string output=Path.GetFullPath(Need("--bound-output"));
         if(Directory.Exists(output)||File.Exists(output))throw new IOException("Refusing to overwrite bound evidence");
@@ -33,7 +36,8 @@ internal static class StrengthenedSpanBoundRunner
         int Finish(string status,int code=0,object? detail=null)
         {
             var value=new{status,seconds=clock.Elapsed.TotalSeconds,budgetSeconds=budget,baselineLowerBoundSeconds=baseline,lowerBoundSeconds=best,
-                improvementSeconds=best-baseline,stages,scope=StrengthenedSpanBoundModel.Scope,originalOptimalityProven=false,detail};
+                improvementSeconds=best-baseline,stages,scope=StrengthenedSpanBoundModel.Scope,originalOptimalityProven=false,
+                runtimeProvenance=RuntimeProvenance.Capture(workers,threads),detail};
             Write("summary.json",value);Progress("Finished",value);Console.WriteLine(JsonSerializer.Serialize(value));return code;
         }
         try
@@ -46,7 +50,9 @@ internal static class StrengthenedSpanBoundRunner
             baseline=best=Math.Max(paths.LowerBoundSeconds,capacity.LowerBoundSeconds??double.NegativeInfinity);
             Write("configuration.json",new{dataset,dataFiles=hashes,budgetSeconds=budget,threads,memoryGB=memory,seed=0,
                 scope=StrengthenedSpanBoundModel.Scope,fromOriginalData=true,localFixings=false,importedSnapshot=false,positiveGapStop=false,
-                originalTimingTolerance=0,routeRelaxationSeconds=0,runningTimeSupplementRatio=0.05,ownRouteDomainPrecheck=true,endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds,endpointClipping=false,baselineLowerBoundSeconds=baseline,
+                originalTimingTolerance=0,routeRelaxationSeconds=0,runningTimeSupplementRatio=0.05,ownRouteDomainPrecheck=true,
+                endpointOccupationSeconds=endpointSeconds,macroEndpointOccupationApplies=false,stationResourceEndpointOccupationApplies=true,
+                endpointClipping=false,baselineLowerBoundSeconds=baseline,runtimeProvenance=RuntimeProvenance.Capture(workers,threads),
                 stationRanking="Full-domain section capacity bound descending, then station name",
                 budgetIncludes="Data loading, certificates, model construction and optimization",
                 notes="Relaxation incumbents are never original upper bounds. Exact macro order coupling is replaced by explicit tolerance outer rows in the final layer."});
@@ -76,7 +82,7 @@ internal static class StrengthenedSpanBoundRunner
                 while(built<targets[stage])
                 {
                     Progress("BuildingStation",new{stage,station=stations[built],builtStations=built});
-                    StrengthenedSpanBoundModel.AddStation(master,stations[built],built,Left);built++;
+                    StrengthenedSpanBoundModel.AddStation(master,stations[built],built,Left,endpointSeconds);built++;
                 }
                 if(final)StrengthenedSpanBoundModel.AddTolerantOrderCoupling(master,Left);
                 model.Update();
@@ -94,6 +100,7 @@ internal static class StrengthenedSpanBoundRunner
                 best=MergeBound(best!.Value,raw,status);
                 var row=new{stage,phase,seconds=clock.Elapsed.TotalSeconds,nativeStatus=status,nativeBound=raw,lowerBoundSeconds=best,
                     baselineLowerBoundSeconds=baseline,improvementSeconds=best-baseline,stations=built,variables=model.NumVars,rows=model.NumConstrs,
+                    stationResourceEndpointOccupationSeconds=built==0?(int?)null:endpointSeconds,
                     relaxedIncumbent= model.SolCount>0?Finite(model.ObjVal):null,relaxedIncumbentIsNotUpperBound=true};
                 File.AppendAllText(Path.Combine(output,"bounds.jsonl"),JsonSerializer.Serialize(row)+Environment.NewLine);
                 Progress("StageFinished",row);

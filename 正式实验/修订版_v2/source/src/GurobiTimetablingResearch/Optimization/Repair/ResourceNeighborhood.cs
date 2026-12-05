@@ -22,7 +22,7 @@ internal sealed record ResourceNeighborhood(IReadOnlySet<string> SeedStopIds,IRe
     /// <exception cref="ArgumentOutOfRangeException">Round or stagnation is out of range.</exception>
     /// <exception cref="TimeoutException">The construction budget expires.</exception>
     internal static ResourceNeighborhood Select(TimetablingInstance instance,MasterSolutionSnapshot snapshot,
-        ResourceConflictProfile profile,int round,int stagnation,Func<double>? remaining=null, bool prioritizeOvertaking = false, bool quotaControl = false)
+        ResourceConflictProfile profile,int round,int stagnation,Func<double>? remaining=null, bool prioritizeOvertaking = false, bool quotaControl = false, bool disableQuotaExpansion = false)
     {
         if(round<1 || stagnation<0) throw new ArgumentOutOfRangeException(nameof(round));
         void CheckBudget() { if(remaining?.Invoke()<=0) throw new TimeoutException("LNS neighborhood deadline expired."); }
@@ -62,9 +62,12 @@ internal sealed record ResourceNeighborhood(IReadOnlySet<string> SeedStopIds,IRe
         var freeStops=seeds.Where(id=>domains[id].Lower==0 && domains[id].Upper==1).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var trains=seeds.Select(id=>instance.StopsById[id].TrainIndex).ToHashSet();
         int trainLimit=Math.Max(trains.Count,stagnation<3?12:stagnation<8?20:32);
-        var quotaSupport=QuotaAblation.Expand(instance, snapshot, seeds, 64, trainLimit, remaining, quotaControl);
-        freeStops.UnionWith(quotaSupport.FreeStopIds);
-        trains.UnionWith(quotaSupport.FreeTimeStopIds.Select(id=>instance.StopsById[id].TrainIndex));
+        var quotaSupport = disableQuotaExpansion ? null : QuotaAblation.Expand(instance, snapshot, seeds, 64, trainLimit, remaining, quotaControl);
+        if (quotaSupport is not null)
+        {
+            freeStops.UnionWith(quotaSupport.FreeStopIds);
+            trains.UnionWith(quotaSupport.FreeTimeStopIds.Select(id=>instance.StopsById[id].TrainIndex));
+        }
         // Boundary trains are selected by physical time proximity, never by input/train-number order.
         var seedStations=seeds.Select(id=>instance.StopsById[id].StationName).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach(var train in instance.TrainStops.Where(s=>seedStations.Contains(s.StationName) && !trains.Contains(s.TrainIndex))
@@ -76,10 +79,10 @@ internal sealed record ResourceNeighborhood(IReadOnlySet<string> SeedStopIds,IRe
         int lower=focusOrders.Min()-(stagnation<3?2:4),upper=focusOrders.Max()+(stagnation<3?2:4);
         foreach(var stop in instance.TrainStops.Where(s=>trains.Contains(s.TrainIndex) && (stagnation>=8 || s.StationOrder>=lower && s.StationOrder<=upper)))
             events.Add(stop.StopId);
-        events.UnionWith(seeds);events.UnionWith(freeStops);events.UnionWith(quotaSupport.FreeTimeStopIds);
+        events.UnionWith(seeds);events.UnionWith(freeStops);if (quotaSupport is not null) events.UnionWith(quotaSupport.FreeTimeStopIds);
         CheckBudget();
         return new(seeds,events,freeStops,stagnation<3?4:stagnation<8?8:12,
-            stagnation<3?600:stagnation<8?1800:null, QuotaExpansions: [quotaSupport]);
+            stagnation<3?600:stagnation<8?1800:null, QuotaExpansions: quotaSupport is null ? [] : [quotaSupport]);
 
         double Time(string id)=>instance.StopsById[id].StopRole==TrainStopRole.Origin?snapshot.DepartureSecondsByStopId[id]:snapshot.ArrivalSecondsByStopId[id];
     }

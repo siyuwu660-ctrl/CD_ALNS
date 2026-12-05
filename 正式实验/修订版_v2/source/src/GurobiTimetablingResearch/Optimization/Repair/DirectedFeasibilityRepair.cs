@@ -5,7 +5,8 @@ namespace GurobiTimetablingResearch.Optimization;
 
 internal sealed record DirectedRepairOptions(double Seconds,string LogPath,bool Elastic=true,int Seed=0,
     bool StabilizeTimes=true,double? MovementRadiusSeconds=600,IReadOnlySet<string>? FreeStopIds=null,int MaxStopChanges=6,bool FeasibilityFirst=false,
-    bool FixUnreleasedOrders=false,bool FixAllOrders=false,bool StopAtZeroElastic=true,bool CapturePropagationIis=false);
+    bool FixUnreleasedOrders=false,bool FixAllOrders=false,bool StopAtZeroElastic=true,bool CapturePropagationIis=false,
+    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds);
 internal sealed record DirectedRepairResult(string Status,MasterSolutionSnapshot? Candidate,double? ElasticDeficitSeconds,
     double? UnknownSupportAmount,double BuildSeconds,double SolveSeconds,int NativeStatus,PartialDiscreteCompileAudit? Audit,
     IReadOnlyDictionary<string,double> ElasticRows,double PolishSeconds=0,int? PolishNativeStatus=null,
@@ -66,6 +67,7 @@ internal static class DirectedFeasibilityRepair
         if(!double.IsFinite(options.Seconds) || options.Seconds<=0 || options.Seed<0) throw new ArgumentException("Invalid repair budget.");
         if(options.MovementRadiusSeconds is double radius && (!double.IsFinite(radius) || radius<0))
             throw new ArgumentException("Invalid temporary retiming radius.");
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(candidate.EndpointOccupationSeconds,options.EndpointOccupationSeconds);
         BottleneckExperimentControls.ValidatePattern(instance,pattern);
         if(options.MaxStopChanges<0 || options.FreeStopIds?.Any(id=>!instance.StopsById.ContainsKey(id))==true)
             throw new ArgumentException("Invalid local stop neighborhood.");
@@ -88,7 +90,7 @@ internal static class DirectedFeasibilityRepair
         using var lease=cacheEligible?modelCache!.Acquire(instance,repairEdges,policy,stationEdges):null;
         using var owned=lease is null?new BasicMilpModelBuilder(instance,neighborRadius:0,additionalSectionEdges:repairEdges,
             serviceWindows:policy,screenTemporalPrecedence:true,preserveOmittedOvertakingSupport:true,promotedMicroComponents:micro,
-            stationEventEdges:stationEdges).Build():null;
+            stationEventEdges:stationEdges,endpointOccupationSeconds:options.EndpointOccupationSeconds).Build():null;
         var source=lease?.Source??owned!;sourceSeconds=clock.Elapsed.TotalSeconds;
         var positions=instance.TrainStops.ToDictionary(s=>(s.TrainIndex,s.StationOrder));
         source.Model.Set(GRB.IntParam.OutputFlag,0);
@@ -260,7 +262,7 @@ internal static class DirectedFeasibilityRepair
                 with { PolishSeconds=polish.Elapsed.TotalSeconds,PolishNativeStatus=source.Model.Status,CompactObjectives=compactObjectives };
         var violations=elastic.Where(p=>p.Value.X>TimetableTimePolicy.NumericToleranceSeconds).ToDictionary(p=>p.Key,p=>p.Value.X);
         double unknown=source.Model.GetVars().Where(v=>v.VarName.StartsWith("unknown_overtaking_support_",StringComparison.Ordinal)).Sum(v=>v.X);
-        return new("UnverifiedRepairCandidate",MasterSolutionSnapshot.Capture(source),violations.Values.Sum(),unknown,buildSeconds,
+        return new("UnverifiedRepairCandidate",MasterSolutionSnapshot.Capture(source,endpointOccupationSeconds:options.EndpointOccupationSeconds),violations.Values.Sum(),unknown,buildSeconds,
             solve.Elapsed.TotalSeconds,compact.Model.Status,compact.Audit,violations,polish.Elapsed.TotalSeconds,source.Model.Status,
             compactObjectives,ObjectiveValues(source.Model),clock.Elapsed.TotalSeconds,warmStart,EffectiveFreeSectionOrders:effectiveFreeSectionOrders,MacroTemplateReused:lease?.TemplateReused??false,FreeSectionOrdersByPair:freeByPair,StageTiming:Timing(),EffectiveFreeStops:effectiveFreeStops,EffectiveFreeStopIds:freeStopIds);
         DirectedRepairStageTiming Timing()=>new(lease?.TemplateBuildSeconds??sourceSeconds,lease?.TemplateCopySeconds??0,sourceSeconds,

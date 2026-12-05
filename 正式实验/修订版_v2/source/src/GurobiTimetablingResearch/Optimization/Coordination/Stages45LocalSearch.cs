@@ -41,10 +41,11 @@ internal static class Stages45LocalModelBuilder
         IReadOnlyDictionary<string,int> stopPattern,MasterSolutionSnapshot? candidate,IReadOnlySet<int> active,
         IReadOnlyList<SectionConflictEdgeRequest> edges,int radius,bool restricted,
         IReadOnlyList<StopLinearCut>? strengthening=null,IReadOnlyList<PromotedMicroComponent>? microRepairs=null,
-        bool allowCandidateStart=true)
+        bool allowCandidateStart=true,int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
     {
         BasicMilpModel model=new BasicMilpModelBuilder(instance,neighborRadius:radius,additionalSectionEdges:edges,
-            serviceWindows:policy,screenTemporalPrecedence:true,promotedMicroComponents:microRepairs).Build();
+            serviceWindows:policy,screenTemporalPrecedence:true,promotedMicroComponents:microRepairs,
+            endpointOccupationSeconds:endpointOccupationSeconds).Build();
         try
         {
             model.Model.Set(GRB.IntParam.OutputFlag,0);

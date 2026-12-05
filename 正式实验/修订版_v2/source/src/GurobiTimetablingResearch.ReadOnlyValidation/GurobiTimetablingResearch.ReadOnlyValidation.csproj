@@ -4,6 +4,7 @@
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <IncludeSourceRevisionInInformationalVersion>true</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../GurobiTimetablingResearch/Domain/TimetablingEnums.cs" Link="Shared/TimetablingEnums.cs" />
@@ -12,6 +13,7 @@
     <Compile Include="../GurobiTimetablingResearch/IO/NormalizedDatasetLoader.cs" Link="Shared/NormalizedDatasetLoader.cs" />
     <Compile Include="../GurobiTimetablingResearch/Optimization/Model/NormalDwellTimeResolver.cs" Link="Shared/NormalDwellTimeResolver.cs" />
     <Compile Include="../GurobiTimetablingResearch/Domain/TimetableTimePolicy.cs" Link="Shared/TimetableTimePolicy.cs" />
+    <Compile Include="../GurobiTimetablingResearch/Domain/RuntimeProvenance.cs" Link="Shared/RuntimeProvenance.cs" />
     <Compile Include="../GurobiTimetablingResearch/Optimization/Model/BenchmarkTrackDomainResolver.cs" Link="Shared/BenchmarkTrackDomainResolver.cs" />
     <Compile Include="../GurobiTimetablingResearch/Optimization/Model/StopModeDomainResolver.cs" Link="Shared/StopModeDomainResolver.cs" />
     <Compile Include="../GurobiTimetablingResearch/Optimization/Model/StationOvertakingResourcePolicy.cs" Link="Shared/StationOvertakingResourcePolicy.cs" />

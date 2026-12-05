@@ -30,7 +30,7 @@ public sealed record ReadOnlyCandidate(
     IReadOnlyList<int> AdmittedTrainIndices,
     IReadOnlyDictionary<string, double> RunningTimeSupplementSecondsByKey,
     IReadOnlyList<ReadOnlyWitness> Witnesses,
-    IReadOnlyList<ReadOnlyTrackOrder>? TrackOrders = null)
+    IReadOnlyList<ReadOnlyTrackOrder>? TrackOrders = null, int? EndpointOccupationSeconds = null)
 {
     public string ComputeCanonicalFingerprint()
     {

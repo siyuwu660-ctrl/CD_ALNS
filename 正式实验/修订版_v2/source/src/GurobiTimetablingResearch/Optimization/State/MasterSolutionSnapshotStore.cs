@@ -1,18 +1,25 @@
 // 快照存储器用带版本信封的 JSON 读写 MasterSolutionSnapshot，并对键集合及数值进行基本校验。
 // 独立存储格式使解状态可以跨进程作为种子复用，而不依赖 Gurobi 模型对象或变量创建顺序。
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace GurobiTimetablingResearch.Optimization;
 
 public static class MasterSolutionSnapshotStore
 {
-    private const int CurrentFormatVersion = 6;
+    private const int PhysicalOrderFormatVersion = 6;
+    private const int CurrentFormatVersion = 7;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
 
+    /// <summary>Persists a timetable and any established endpoint occupation contract.</summary>
+    /// <param name="path">Destination snapshot JSON file.</param>
+    /// <param name="instanceName">Original normalized instance identity.</param>
+    /// <param name="snapshot">Timetable and evidence. A null endpoint contract retains the legacy physical-order format.</param>
+    /// <exception cref="InvalidDataException">The supplied endpoint occupation duration is out of range.</exception>
     public static void Save(string path, string instanceName, MasterSolutionSnapshot snapshot)
     {
         string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
@@ -21,8 +28,10 @@ public static class MasterSolutionSnapshotStore
             Directory.CreateDirectory(directory);
         }
 
+        int? endpointSeconds = snapshot.EndpointOccupationSeconds;
+        if (endpointSeconds.HasValue) StationEndpointOccupationPolicy.ResolveSavedSeconds(endpointSeconds);
         SnapshotEnvelope envelope = new(
-            CurrentFormatVersion,
+            endpointSeconds.HasValue ? CurrentFormatVersion : PhysicalOrderFormatVersion,
             instanceName,
             snapshot.ObjectiveValue,
             new Dictionary<string, double>(snapshot.ArrivalSecondsByStopId, StringComparer.OrdinalIgnoreCase),
@@ -39,7 +48,7 @@ public static class MasterSolutionSnapshotStore
             snapshot.BoundReport,
             snapshot.VerifiedMicroAssignments?.ToList(),
             snapshot.ServiceObjective,
-            snapshot.TrackOrders?.ToList());
+            snapshot.TrackOrders?.ToList(), endpointSeconds);
         File.WriteAllText(path, JsonSerializer.Serialize(envelope, JsonOptions));
     }
 
@@ -66,6 +75,9 @@ public static class MasterSolutionSnapshotStore
             throw new InvalidDataException("Master snapshot train set does not match the loaded instance.");
         }
 
+        if (envelope.FormatVersion >= 7 && envelope.EndpointOccupationSeconds is null)
+            throw new InvalidDataException("Version 7 snapshots require endpoint occupation metadata.");
+
         return CreateSnapshot(
             envelope.ObjectiveValue,
             envelope.ArrivalSecondsByStopId,
@@ -79,7 +91,7 @@ public static class MasterSolutionSnapshotStore
             envelope.SolutionRole,
             envelope.BoundReport,
             envelope.VerifiedMicroAssignments,
-            envelope.ServiceObjective, envelope.TrackOrders);
+            envelope.ServiceObjective, envelope.TrackOrders, envelope.EndpointOccupationSeconds);
     }
 
     /// <summary>
@@ -110,7 +122,7 @@ public static class MasterSolutionSnapshotStore
             payload.SolutionRole,
             payload.BoundReport,
             payload.VerifiedMicroAssignments,
-            payload.ServiceObjective, payload.TrackOrders);
+            payload.ServiceObjective, payload.TrackOrders, payload.EndpointOccupationSeconds);
     }
 
     private static MasterSolutionSnapshot CreateSnapshot(
@@ -126,8 +138,10 @@ public static class MasterSolutionSnapshotStore
         TimetableSolutionRole solutionRole,
         OptimizationBoundReport? boundReport,
         IReadOnlyList<VerifiedMicroAssignmentWitness>? witnesses,
-        ServiceObjectiveVector? serviceObjective, IReadOnlyList<TrackOrderWitness>? trackOrders) =>
-        new(
+        ServiceObjectiveVector? serviceObjective, IReadOnlyList<TrackOrderWitness>? trackOrders, int? endpointOccupationSeconds)
+    {
+        _ = StationEndpointOccupationPolicy.ResolveSavedSeconds(endpointOccupationSeconds);
+        return new(
             objectiveValue,
             new Dictionary<string, double>(arrivals, StringComparer.OrdinalIgnoreCase),
             new Dictionary<string, double>(departures, StringComparer.OrdinalIgnoreCase),
@@ -140,7 +154,8 @@ public static class MasterSolutionSnapshotStore
             solutionRole,
             boundReport,
             witnesses?.ToArray(),
-            serviceObjective, trackOrders);
+            serviceObjective, trackOrders, endpointOccupationSeconds);
+    }
 
     private sealed record SnapshotEnvelope(
         int FormatVersion,
@@ -157,7 +172,8 @@ public static class MasterSolutionSnapshotStore
         TimetableSolutionRole SolutionRole = TimetableSolutionRole.WorkingSolution,
         OptimizationBoundReport? BoundReport = null,
         List<VerifiedMicroAssignmentWitness>? VerifiedMicroAssignments = null,
-        ServiceObjectiveVector? ServiceObjective = null, List<TrackOrderWitness>? TrackOrders = null);
+        ServiceObjectiveVector? ServiceObjective = null, List<TrackOrderWitness>? TrackOrders = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? EndpointOccupationSeconds = null);
 
     private sealed record SnapshotPayload(
         double ObjectiveValue,
@@ -172,5 +188,5 @@ public static class MasterSolutionSnapshotStore
         TimetableSolutionRole SolutionRole = TimetableSolutionRole.WorkingSolution,
         OptimizationBoundReport? BoundReport = null,
         List<VerifiedMicroAssignmentWitness>? VerifiedMicroAssignments = null,
-        ServiceObjectiveVector? ServiceObjective = null, List<TrackOrderWitness>? TrackOrders = null);
+        ServiceObjectiveVector? ServiceObjective = null, List<TrackOrderWitness>? TrackOrders = null, int? EndpointOccupationSeconds = null);
 }

@@ -11,7 +11,8 @@ namespace GurobiTimetablingResearch.Optimization;
 internal static class DirectedMicroCoreBuilder
 {
     internal static CompleteStationMicroComponentBuildResult Build(BasicMilpModel model,
-        StationLevelMicroSubproblemResult station,int round,IReadOnlyList<PromotedMicroComponent>? retained=null)
+        StationLevelMicroSubproblemResult station,int round,IReadOnlyList<PromotedMicroComponent>? retained=null,
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
     {
         if(station.AssignmentResult.Status!=MicroSolveStatus.ProvenInfeasible)
             return new(false,null,"unknown_does_not_create_core_feedback",0,0);
@@ -21,7 +22,7 @@ internal static class DirectedMicroCoreBuilder
             .SelectMany(c=>c.Requirements).Select(r=>r.RequirementId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if(ids.IsSubsetOf(previous)) return new(false,null,"core_already_in_coherent_station_component",ids.Count,0);
         ids.UnionWith(previous);
-        var all=ValidityFirstHotspotComponentBuilder.BuildCompleteStationComponent(model,station.StationName,StationEndpointOccupationPolicy.DefaultSeconds,round,"directed_core_resource_subset");
+        var all=ValidityFirstHotspotComponentBuilder.BuildCompleteStationComponent(model,station.StationName,endpointOccupationSeconds,round,"directed_core_resource_subset");
         if(!all.IsComplete || all.Component is null) return all;
         var requirements=all.Component.Requirements.Where(r=>ids.Contains(r.RequirementId)).ToArray();
         if(requirements.Length!=ids.Count) return new(false,null,"incomplete_core_mapping",0,0);

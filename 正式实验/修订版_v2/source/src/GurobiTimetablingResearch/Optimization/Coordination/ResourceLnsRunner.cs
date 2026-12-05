@@ -7,12 +7,16 @@ namespace GurobiTimetablingResearch.Optimization;
 internal sealed record ResourceRunOptions(string OutputDirectory,double TotalSeconds=14400,double IterationSeconds=150,
     double ReserveSeconds=600,int Seed=0,int MaxRounds=500,bool StopAtFirstJoint=false,double TargetRelativeGap=.01,
     double BoundPassSeconds=120,double BoundTotalSeconds=900,int BoundEveryQualityRounds=10,double? QualityIterationSeconds=null,bool UseAlns=false,bool CompactOutput=false,ResourceAlnsSettings? AlnsSettings=null,
-    bool ResumeStrictJoint=false,double PriorElapsedSeconds=0,bool ImproveQuality=false,bool GuideFeasibilitySpan=false, bool QuotaControl = false);
+    bool ResumeStrictJoint=false,double PriorElapsedSeconds=0,bool ImproveQuality=false,bool GuideFeasibilitySpan=false, bool QuotaControl = false,
+    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds, bool DisableQuotaExpansion=false,
+    bool DisableGlobalRetiming=false, bool RandomTrainNeighborhood=false, int Workers=1);
 internal sealed record ResourceRunResult(string Status,bool CompleteMacroFeasible,bool JointFeasible,int Rounds,double Seconds,
     ServiceObjectiveVector? BestObjective,string? BestFingerprint,ResourceSpanGapReport SpanGap,string StopReason,
     int? FirstJointRound,double? FirstJointSeconds,int QualityRounds,double BoundEffortSeconds,string BoundStatus,string FinalVerificationStatus,
     int FastVerifyPassButStrictRejectCount=0,bool FastVerifyFinalAuditBudgetExpired=false,int? FastVerifyLastRollbackRound=null,string? FastVerifyLastRollbackStatus=null,
-    int FastMacroCarrierBuildCount=0,int FastMacroCarrierRebuildCount=0,double FastMacroCarrierBuildSeconds=0)
+    int FastMacroCarrierBuildCount=0,int FastMacroCarrierRebuildCount=0,double FastMacroCarrierBuildSeconds=0,
+    bool DisableQuotaExpansion=false, bool DisableGlobalRetiming=false, string NeighborhoodMode="ConflictDriven",
+    int EndpointOccupationSeconds=0, object? RuntimeProvenance=null)
 {
     /// <summary>Business comparator key for the accepted timetable in the summary.</summary>
     public object? ObjectiveSelectionKey => ResourceSpanObjectivePolicy.SummaryKey(BestObjective);
@@ -39,6 +43,8 @@ internal static class ResourceLnsRunner
             throw new ArgumentException("Invalid resource LNS options.");
         if((options.ImproveQuality || options.GuideFeasibilitySpan) && !options.UseAlns)
             throw new ArgumentException("Search improvements require ALNS.");
+        ValidateAblations(options.UseAlns, options.QuotaControl, options.DisableQuotaExpansion, options.DisableGlobalRetiming, options.RandomTrainNeighborhood);
+        _ = StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds, options.EndpointOccupationSeconds);
         _=ResourceSpanGapReport.Calculate(null,null,options.TargetRelativeGap);
         if(!double.IsFinite(options.PriorElapsedSeconds) || options.PriorElapsedSeconds<0)
             throw new ArgumentException("Invalid prior elapsed seconds.");
@@ -59,14 +65,17 @@ internal static class ResourceLnsRunner
             Stages45Runner.Write(output,name,value!);
         }
         var adaptive=options.UseAlns?new ResourceAlnsPolicy(options.Seed,options.AlnsSettings,options.ImproveQuality):null;
-        var neighborhoods=options.UseAlns?new ResourceAlnsNeighborhood(instance, options.QuotaControl):null;
+        var neighborhoods=options.UseAlns?new ResourceAlnsNeighborhood(instance, options.QuotaControl, options.DisableQuotaExpansion, options.RandomTrainNeighborhood, options.Seed):null;
         var feasibilityMemory=new ResourceFeasibilitySearchMemory();
         var feasibilityLinks=new Dictionary<string,IReadOnlyList<ResourceTightLink>>(StringComparer.Ordinal);
         var qualityBudgets=options.ImproveQuality?new ResourceQualityBudgetPolicy(options.Seed):null;
         string localOutput=options.CompactOutput?Path.Combine(output,".scratch"):output;
         Directory.CreateDirectory(localOutput);
         var policy=ServiceWindowPolicy.Create(instance,new(true));
-        snapshot=snapshot with { VerifiedMicroAssignments=options.ResumeStrictJoint?snapshot.VerifiedMicroAssignments:null,BoundReport=null,SolutionRole=TimetableSolutionRole.WorkingSolution };
+        string neighborhoodMode = options.RandomTrainNeighborhood ? "RandomTrainBaseline" : "ConflictDriven";
+        int endpointSeconds = options.EndpointOccupationSeconds;
+        snapshot=snapshot with { VerifiedMicroAssignments=options.ResumeStrictJoint?snapshot.VerifiedMicroAssignments:null,BoundReport=null,
+            SolutionRole=TimetableSolutionRole.WorkingSolution,EndpointOccupationSeconds=endpointSeconds };
         MasterSolutionSnapshotStore.Save(Path.Combine(output,"input_macro.snapshot.json"),instance.Meta.InstanceName,snapshot);
         Write("configuration.json",new { options,instance.Meta,policy,inputFingerprint=SnapshotFingerprint.Calculate(snapshot),
             freshMicroState=!options.ResumeStrictJoint,importedFeedbackCount=0,importedMicroAssignments=snapshot.VerifiedMicroAssignments?.Count??0,
@@ -74,7 +83,10 @@ internal static class ResourceLnsRunner
             binarySha256=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(typeof(ResourceLnsRunner).Assembly.Location))),
             scope="FullMacroRestrictedLocalSearch_OnlyStrictReadbackAcceptsJoint",globalLowerBound=(double?)null,
             objectiveSchedule=options.GuideFeasibilitySpan?"ConflictFirst_BoundedSpanGuidance_ThenSpan_WindowPenalty_Supplement":"UnchangedUntilFirstStrictJoint_ThenSpan_WindowPenalty_Supplement",
-            boundScope=ResourceGlobalSpanBoundSolver.BoundScope,boundStartsAfterFirstStrictJoint=true });
+            boundScope=ResourceGlobalSpanBoundSolver.BoundScope,boundStartsAfterFirstStrictJoint=true, neighborhoodMode,
+            endpointOccupationSeconds=endpointSeconds, options.DisableQuotaExpansion, options.DisableGlobalRetiming,
+            fixedStructureLpThreads=0,
+            runtimeProvenance=RuntimeProvenance.Capture(options.Workers,4) });
         MasterSolutionSnapshot? joint=null;ServiceObjectiveVector? objective=null;
         var verification = new ResourceQualityVerification();
         using var fastCarrier = options.ImproveQuality ? new PersistentMacroCandidateVerifier(instance, policy) : null;
@@ -85,6 +97,11 @@ internal static class ResourceLnsRunner
         var retimingAttempts=new RetimingAttemptPolicy();
         HashSet<string> closedQuotaRecoverySignatures=new(StringComparer.Ordinal);
         string? lastRetimingBest=null;int lastRetimingRound=-10;double retimingEffortSeconds=0;
+        ServiceObjectiveVector? firstJointObjective = null, firstLpObjective = null;
+        string? firstJointFingerprint = null, firstLpFingerprint = null;
+        string firstLpStatus = options.DisableGlobalRetiming ? "Disabled" : options.StopAtFirstJoint || !options.ImproveQuality ? "NotScheduled" : "NoFirstJoint";
+        bool firstLpAttempted = false;
+        double firstLpSeconds = 0;
         double? qualityStarted=null;int round=0,stagnation=0;bool completeMacro=false;
         string status="UnknownBudget";var pool=new ResourceCandidatePool(6);ResourceMacroTemplate? template=null;
         bool finalVerificationAttempted=false,finalVerificationFailed=false;
@@ -103,12 +120,13 @@ internal static class ResourceLnsRunner
             if(!initial.CompleteMacro || initial.Canonical is null) { status=initial.Status;FinalVerification();return Finish(); }
             snapshot=initial.Canonical with { VerifiedMicroAssignments=null,BoundReport=null,SolutionRole=TimetableSolutionRole.WorkingSolution };
             AcceptJoint(initial,0);
+            TryInitialRetiming();
             if(options.StopAtFirstJoint && joint is not null)
             {
                 status="JointFeasible";finalVerificationStatus="AlreadyStrictlyVerifiedJoint";
                 return Finish();
             }
-            var profile=ResourceConflictProfiler.Evaluate(instance,snapshot,SearchRemaining,preferred:Preferred(joint));SaveProfile("initial_profile.json",profile);
+            var profile=ResourceConflictProfiler.Evaluate(instance,snapshot,SearchRemaining,preferred:Preferred(joint), endpointOccupationSeconds:endpointSeconds);SaveProfile("initial_profile.json",profile);
             if(!pool.Add(snapshot,profile)) { status="UnknownInitialResourceProfile";FinalVerification();return Finish(); }
             SaveBest();double lastBuild=0;
             if(options.MaxRounds>0 && !(options.StopAtFirstJoint && joint is not null) && SearchRemaining()>0)
@@ -137,13 +155,13 @@ internal static class ResourceLnsRunner
                 var anchor = joint is null ? pool.Select(round, stagnation) : new ResourcePoolEntry(qualityAnchor!, ProfileForQualityAnchor(qualityAnchor!));
                 string anchorSearchKey=ResourceFeasibilitySearchMemory.AnchorKey(anchor.Snapshot);
                 neighborhoods?.PreparePhase(qualityPhase,options.ImproveQuality);
-                if(qualityPhase && options.ImproveQuality)
+                if(qualityPhase && options.ImproveQuality && !options.RandomTrainNeighborhood)
                     neighborhoods!.BlockingLinks=template.TightLinks(anchor.Snapshot,SearchRemaining).Concat(microLinks).Distinct().ToArray();
                 var neighborhoodClock=System.Diagnostics.Stopwatch.StartNew();
                 if(!qualityPhase && neighborhoods is not null)
                 {
                     neighborhoods.FeasibilityRadiusCap=ResourceFeasibilitySearchMemory.RadiusCap(stagnation);
-                    if(stagnation>=3)
+                    if(!options.RandomTrainNeighborhood && stagnation>=3)
                     {
                         if(!feasibilityLinks.TryGetValue(anchorSearchKey,out var links))
                         {
@@ -177,8 +195,8 @@ internal static class ResourceLnsRunner
                     ((qualityPhase?qualityRound:round)==1?"InitialLegacy":"StagnationLegacy"):"Adaptive";
                 selectionReason=recoverySelection??selectionReason;
                 var neighborhood=action is not null?neighborhoods!.Build(anchor.Snapshot,anchor.Profile,action,qualityPhase?qualityRound:round,SearchRemaining,stagnation,qualityPhase):
-                    qualityPhase?ResourceSpanNeighborhood.Select(instance,anchor.Snapshot,qualityRound,stagnation,SearchRemaining):
-                    ResourceNeighborhood.Select(instance,anchor.Snapshot,anchor.Profile,round,stagnation,SearchRemaining);
+                    qualityPhase?ResourceSpanNeighborhood.Select(instance,anchor.Snapshot,qualityRound,stagnation,SearchRemaining, disableQuotaExpansion:options.DisableQuotaExpansion):
+                    ResourceNeighborhood.Select(instance,anchor.Snapshot,anchor.Profile,round,stagnation,SearchRemaining, disableQuotaExpansion:options.DisableQuotaExpansion);
                 string neighborhoodSignature=ResourceFeasibilitySearchMemory.ScopeKey(neighborhood);
                 int nativeSeed=!qualityPhase && options.UseAlns?FeasibilityNativeSeed(options.Seed,round):options.Seed;
                 neighborhoodClock.Stop();double neighborhoodSeconds=neighborhoodClock.Elapsed.TotalSeconds;
@@ -223,7 +241,8 @@ internal static class ResourceLnsRunner
                     new(budget,Path.Combine(localOutput,options.CompactOutput?"local.log":$"round_{round:D3}.log"),
                         nativeSeed,RequireZeroMicro:joint is not null,BoundedAlnsConstruction:options.UseAlns,
                         ExploreStructure:qualityPhase && options.ImproveQuality && stagnation>=2 && qualityRound%3==0,
-                        AdaptiveQualityBudget:qualityPhase && options.ImproveQuality,QualityPatienceSeconds:effortChoice?.Seconds),SearchRemaining);
+                        AdaptiveQualityBudget:qualityPhase && options.ImproveQuality,QualityPatienceSeconds:effortChoice?.Seconds,
+                        EndpointOccupationSeconds:endpointSeconds),SearchRemaining);
                 var comparedCandidate = repair.Candidate;
                 MasterSolutionSnapshot? comparedCanonical = null;
                 int comparedNativeStatus = repair.NativeStatus;
@@ -255,7 +274,7 @@ internal static class ResourceLnsRunner
                         roundStatus = "SkippedVerification_RejectedByAcceptCurrentPrecheck";
                     else if(diagnosis.ReadyForStrictCheck)
                     {
-                        evaluated=ResourceConflictProfiler.Evaluate(instance,candidate,SearchRemaining,anchor.Profile,options.UseAlns?repair.SelectedResources:null);
+                        evaluated=ResourceConflictProfiler.Evaluate(instance,candidate,SearchRemaining,anchor.Profile,options.UseAlns?repair.SelectedResources:null, endpointOccupationSeconds:endpointSeconds);
                         SaveProfile($"round_{round:D3}_profile.json",evaluated);
                         candidateValid=evaluated.Complete && evaluated.UnknownStations==0;
                         if(!qualityPhase && options.GuideFeasibilitySpan && candidateValid && repair.MicroSlack is double microSlack &&
@@ -272,7 +291,8 @@ internal static class ResourceLnsRunner
                                     var baseValue=ServiceBusinessObjectiveEvaluator.Calculate(instance,candidate,policy);
                                     var guided=ResourceLocalSolver.Solve(template,anchor.Snapshot,neighborhood,anchor.Profile,
                                         new(guideBudget,Path.Combine(localOutput,"guide.log"),nativeSeed,BoundedAlnsConstruction:true,
-                                            Guidance:new(microSlack,baseValue.ServicePenalty,baseValue.GlobalSpanSeconds),StopAtZeroMicro:true),GuideRemaining);
+                                            Guidance:new(microSlack,baseValue.ServicePenalty,baseValue.GlobalSpanSeconds),StopAtZeroMicro:true,
+                                            EndpointOccupationSeconds:endpointSeconds),GuideRemaining);
                                     double secondsBeforeGuideRecovery=iterationClock.Elapsed.TotalSeconds-externalRecoverySeconds;
                                     guided=RecoverClosedQuota(guided,GuideRemaining,guideBudget,action?.Id,out var guidedRecovery);
                                     externalRecoverySeconds+=guidedRecovery.Seconds;
@@ -281,7 +301,7 @@ internal static class ResourceLnsRunner
                                     guidanceStatus=guided.Status;
                                     if(guided.Candidate is not null && GuideRemaining()>0 && DirectedCandidateDiagnostics.Analyze(instance,guided.Candidate).ReadyForStrictCheck)
                                     {
-                                        var guidedProfile=ResourceConflictProfiler.Evaluate(instance,guided.Candidate,GuideRemaining,anchor.Profile,guided.SelectedResources);
+                                        var guidedProfile=ResourceConflictProfiler.Evaluate(instance,guided.Candidate,GuideRemaining,anchor.Profile,guided.SelectedResources, endpointOccupationSeconds:endpointSeconds);
                                         var guidedValue=ServiceBusinessObjectiveEvaluator.Calculate(instance,guided.Candidate,policy);
                                         if(ResourceSearchPolicy.GuidanceAccepts(evaluated.ViolationSeconds,baseValue,guidedProfile.ViolationSeconds,guidedValue,
                                             guidedProfile.Complete && guidedProfile.UnknownStations==0,couldBeJoint:ShouldStrictlyVerify(guidedProfile)))
@@ -330,7 +350,7 @@ internal static class ResourceLnsRunner
                             {
                                 verificationLevel = "Fast";
                                 var fast = ResourceQualityVerification.VerifyWorking(instance, fastCarrier!, candidate, evaluated,
-                                    SearchRemaining, Path.Combine(localOutput, "working_candidate.log"));
+                                    SearchRemaining, Path.Combine(localOutput, "working_candidate.log"), endpointOccupationSeconds:endpointSeconds);
                                 fastMacroSeconds = fast.MacroSeconds;
                                 fastMicroSeconds = fast.MicroSeconds;
                                 verifiedCandidate = fast.Candidate;
@@ -393,7 +413,7 @@ internal static class ResourceLnsRunner
                 ResourceConflictProfile ProfileForQualityAnchor(MasterSolutionSnapshot source)
                 {
                     if (!options.ImproveQuality)
-                        return ResourceConflictProfiler.Evaluate(instance, source, SearchRemaining, pool.Best.Profile, Preferred(source));
+                        return ResourceConflictProfiler.Evaluate(instance, source, SearchRemaining, pool.Best.Profile, Preferred(source), endpointOccupationSeconds:endpointSeconds);
                     string key = ResourceQualityVerification.CandidateKey(source);
                     if (qualityProfile?.Complete == true && qualityProfile.UnknownStations == 0 &&
                         key == qualityProfileKey && cachedQualityLinks.SequenceEqual(microLinks) &&
@@ -402,7 +422,7 @@ internal static class ResourceLnsRunner
                         qualityProfileReused = true;
                         return qualityProfile;
                     }
-                    qualityProfile = ResourceConflictProfiler.Evaluate(instance, source, SearchRemaining, qualityProfile ?? pool.Best.Profile, Preferred(source));
+                    qualityProfile = ResourceConflictProfiler.Evaluate(instance, source, SearchRemaining, qualityProfile ?? pool.Best.Profile, Preferred(source), endpointOccupationSeconds:endpointSeconds);
                     qualityProfileKey = key;
                     cachedQualityLinks = microLinks.ToArray();
                     return qualityProfile;
@@ -425,6 +445,8 @@ internal static class ResourceLnsRunner
                     verificationLevel,verificationSeconds,fastMacroSeconds,fastMicroSeconds,candidateFast,qualityProfileReused,
                     fastMacroCarrierBuildCount=fastCarrier?.BuildCount??0,fastMacroCarrierRebuildCount=fastCarrier?.RebuildCount??0,
                     stationCacheHits=evaluated?.StationCacheHits,stationCacheMisses=evaluated?.StationCacheMisses,
+                    neighborhoodMode, quotaExpansionCount=neighborhood.QuotaExpansions?.Count??0,
+                    releasedTrainIndices=neighborhood.FreeTimeStopIds.Select(id=>instance.StopsById[id].TrainIndex).Distinct().Order().ToArray(),
                     fastVerifyPassButStrictRejectCount=verification.FastVerifyPassButStrictRejectCount,
                     fastVerifyFinalAuditBudgetExpired=verification.FastVerifyFinalAuditBudgetExpired,
                     fastVerifyLastRollbackRound=verification.FastVerifyLastRollbackRound,fastVerifyLastRollbackStatus=verification.FastVerifyLastRollbackStatus,
@@ -452,6 +474,7 @@ internal static class ResourceLnsRunner
                 }
                 if(options.UseAlns || options.CompactOutput)
                     File.AppendAllText(Path.Combine(output,"iterations.jsonl"),System.Text.Json.JsonSerializer.Serialize(iteration)+Environment.NewLine);
+                if (!hadJoint && joint is not null) TryInitialRetiming();
                 if(joint is not null) WriteGap("QualityRoundCompleted");
                 Write("progress.json",new { round,status=roundStatus,action=effectiveAction,sourceAction=action?.Id,candidateFromRecovery,selectionReason,neighborhoodSeconds,seconds=clock.Elapsed.TotalSeconds,remainingSeconds=Remaining(),
                     bestViolationSeconds=pool.Best.Profile.ViolationSeconds,currentViolationSeconds=evaluated?.ViolationSeconds,
@@ -513,14 +536,25 @@ internal static class ResourceLnsRunner
             }
         }
 
-        void TryGlobalRetiming()
+        void TryInitialRetiming()
         {
-            if(joint is null || options.StopAtFirstJoint || !options.ImproveQuality || SearchRemaining()<15)return;
+            if (firstLpAttempted || joint is null || options.StopAtFirstJoint || !options.ImproveQuality || options.DisableGlobalRetiming) return;
+            firstLpAttempted = true;
+            double allowance = Math.Min(600, Math.Min(SearchRemaining() * .5, Math.Max(30, options.TotalSeconds * .08)));
+            if (allowance <= 0) { firstLpStatus = "UnknownInitialRetimingBudget"; return; }
+            TryGlobalRetiming(allowance);
+        }
+
+        void TryGlobalRetiming(double? firstAllowance = null)
+        {
+            if(joint is null || options.StopAtFirstJoint || !options.ImproveQuality || options.DisableGlobalRetiming)return;
+            bool initial = firstAllowance.HasValue;
             string fingerprint=SnapshotFingerprint.Calculate(joint);
-            if(fingerprint==lastRetimingBest && stagnation<3 || qualityRound-lastRetimingRound<3)return;
-            double allowance=RetimingAttemptPolicy.AvailableAllowance(options.TotalSeconds,SearchRemaining(),retimingEffortSeconds);
-            if(retimingEffortSeconds>=options.TotalSeconds*.05 || allowance<10 || !retimingAttempts.CanFitAttempt(allowance))return;
-            if(!retimingAttempts.CanAttemptSource(fingerprint,qualityRound,allowance,out string sourceRetryReason))return;
+            if(!initial && (SearchRemaining()<15 || fingerprint==lastRetimingBest && stagnation<3 || qualityRound-lastRetimingRound<3))return;
+            double allowance=firstAllowance??RetimingAttemptPolicy.AvailableAllowance(options.TotalSeconds,SearchRemaining(),retimingEffortSeconds);
+            if(!initial && (retimingEffortSeconds>=options.TotalSeconds*.05 || allowance<10 || !retimingAttempts.CanFitAttempt(allowance)))return;
+            string sourceRetryReason = "FirstJointStage";
+            if(!initial && !retimingAttempts.CanAttemptSource(fingerprint,qualityRound,allowance,out sourceRetryReason))return;
             var effort=System.Diagnostics.Stopwatch.StartNew();
             double RetimingRemaining()=>Math.Min(allowance-effort.Elapsed.TotalSeconds,SearchRemaining());
             double verificationReserve=retimingAttempts.VerificationReserve(allowance);
@@ -544,7 +578,7 @@ internal static class ResourceLnsRunner
                 {
                     if(OptimizationRemaining()<=0)throw new TimeoutException("Retiming certificate budget expired.");
                     var built=MicroWitnessCertificateBuilder.Build(new(instance,source,station.ToArray(),
-                        instance.Meta.InstanceName,MicroWitnessCertificate.CurrentRuleVersion(instance, StationEndpointOccupationPolicy.DefaultSeconds),0));
+                        instance.Meta.InstanceName,MicroWitnessCertificate.CurrentRuleVersion(instance, endpointSeconds),0,endpointSeconds));
                     if(!built.IsSupported || built.Certificate is null)
                         throw new InvalidDataException("Retiming certificate unsupported: "+built.Reason);
                     patterns.Add(built.Certificate);
@@ -557,12 +591,12 @@ internal static class ResourceLnsRunner
                 if(OptimizationRemaining()<=0)throw new TimeoutException("Retiming build budget expired.");
                 using var coordinator=FixedDiscreteContinuousCoordinator.Build(instance,source,patterns,
                     stationEventEdges:SavedJointSnapshotVerifier.ResolveSavedStationEdges(instance,source),
-                    serviceWindows:policy,spanFirstRetiming:true,remaining:OptimizationRemaining);
+                    endpointOccupationSeconds:endpointSeconds,serviceWindows:policy,spanFirstRetiming:true,remaining:OptimizationRemaining);
                 constructionCompleted=true;buildSeconds=effort.Elapsed.TotalSeconds;
                 retimingAttempts.ObserveBuild(buildSeconds);
                 structure=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                     System.Text.Encoding.UTF8.GetBytes(payload+"|"+coordinator.DiscreteBranchKey)));
-                if(!retimingAttempts.CanAttemptStructure(structure,qualityRound,allowance,out string structureRetryReason))
+                if(!initial && !retimingAttempts.CanAttemptStructure(structure,qualityRound,allowance,out string structureRetryReason))
                 {retimingStatus="DeferredStructure_"+structureRetryReason;return;}
                 if(OptimizationRemaining()<=0){buildExpired=true;throw new TimeoutException("Retiming construction exhausted optimization allowance.");}
                 Progress("GlobalRetimingOptimize");
@@ -581,31 +615,53 @@ internal static class ResourceLnsRunner
                     // Retain fixed tracks/routes as preferred witnesses with refreshed times. All acceptance
                     // still passes independent macro/micro checks and saved-snapshot fixed-resource readback.
                     string candidateFingerprint=SnapshotFingerprint.Calculate(result.Snapshot);
-                    var candidate=result.Snapshot with { VerifiedMicroAssignments=source.VerifiedMicroAssignments?.Select(w=>w with {
+                    var candidate=result.Snapshot with { TrackOrders=source.TrackOrders,EndpointOccupationSeconds=endpointSeconds,
+                        VerifiedMicroAssignments=source.VerifiedMicroAssignments?.Select(w=>w with {
                         CandidateSnapshotFingerprint=candidateFingerprint,
                         ArrivalSeconds=result.Snapshot.ArrivalSecondsByStopId[w.RequirementId],
                         DepartureSeconds=result.Snapshot.DepartureSecondsByStopId[w.RequirementId] }).ToArray() };
                     Progress("GlobalRetimingStrictVerification");
                     var verificationClock=System.Diagnostics.Stopwatch.StartNew();
                     Stages45JointProof proof;
-                    try { proof=Verify(candidate,100000+qualityRound,RetimingRemaining); }
+                    int verificationRound = initial ? 100000 : 100000+qualityRound;
+                    try { proof=Verify(candidate,verificationRound,RetimingRemaining); }
                     finally { verificationSeconds=verificationClock.Elapsed.TotalSeconds; }
-                    strictRetimingVerified=proof.JointFeasible && proof.Readback?.Passed==true;
+                    strictRetimingVerified=proof.JointFeasible && proof.Readback?.Passed==true && proof.Canonical is not null &&
+                        SameFixedStructure(source, proof.Canonical);
+                    retimingStatus = strictRetimingVerified ? proof.Status : proof.JointFeasible ? "FixedStructureChanged" : proof.Status;
                     if(allObjectivesOptimal && strictRetimingVerified)attemptOutcome=RetimingAttemptOutcome.AllObjectivesOptimal;
-                    AcceptJoint(proof,100000+qualityRound);
-                    accepted=SnapshotFingerprint.Calculate(joint!)!=fingerprint;
-                    if(accepted){verification.Accept(joint!, strict:true);qualityStructures.Add(ResourceSearchPolicy.StructureKey(joint!));qualityTimetables.Add(ResourceSearchPolicy.TimetableKey(joint!));}
+                    if (strictRetimingVerified)
+                    {
+                        if (initial)
+                        {
+                            firstLpObjective = proof.Canonical!.ServiceObjective;
+                            firstLpFingerprint = SnapshotFingerprint.Calculate(proof.Canonical);
+                        }
+                        AcceptJoint(proof,verificationRound,allowEquivalent:initial);
+                        accepted=ReferenceEquals(joint, proof.Canonical);
+                        if(accepted){verification.Accept(joint!, strict:true);qualityStructures.Add(ResourceSearchPolicy.StructureKey(joint!));qualityTimetables.Add(ResourceSearchPolicy.TimetableKey(joint!));}
+                    }
                 }
             }
             catch(Exception ex){buildExpired|=!constructionCompleted && OptimizationRemaining()<=0;retimingStatus="SkippedOrFailed_ExistingStrictJointRetained: "+ex.Message;}
             finally
             {
                 if(!constructionCompleted){buildSeconds=effort.Elapsed.TotalSeconds;retimingAttempts.ObserveBuild(buildSeconds);}
-                retimingEffortSeconds+=effort.Elapsed.TotalSeconds;
+                if (initial)
+                {
+                    firstLpSeconds=effort.Elapsed.TotalSeconds;
+                    firstLpStatus=retimingStatus;
+                }
+                else retimingEffortSeconds+=effort.Elapsed.TotalSeconds;
                 if(buildExpired)attemptOutcome=RetimingAttemptOutcome.BuildBudgetExpired;
                 retimingAttempts.Record(fingerprint,structure,qualityRound,allowance,
                     attemptOutcome,scalarAttempted);
-                File.AppendAllText(Path.Combine(output,"retiming_history.jsonl"),System.Text.Json.JsonSerializer.Serialize(new {qualityRound,sourceFingerprint=fingerprint,structure,retimingStatus,scalarStatus,scalarAttempted,buildExpired,accepted,
+                if (initial && strictRetimingVerified && firstLpFingerprint is string after && after != fingerprint)
+                {
+                    retimingAttempts.Record(after, structure, qualityRound, allowance, attemptOutcome, scalarAttempted:false);
+                    lastRetimingBest=after;
+                }
+                File.AppendAllText(Path.Combine(output,"retiming_history.jsonl"),System.Text.Json.JsonSerializer.Serialize(new {qualityRound,initialFixedStructureLp=initial,sourceFingerprint=fingerprint,structure,retimingStatus,scalarStatus,scalarAttempted,buildExpired,accepted,
                     sourceRetryReason,sourceFeasibility,objectiveStages,allObjectivesOptimal,strictRetimingVerified,attemptOutcome,
                     allowanceSeconds=allowance,verificationReserveSeconds=verificationReserve,buildSeconds,scalarSeconds,verificationSeconds,
                     wallSeconds=effort.Elapsed.TotalSeconds,totalRetimingSeconds=retimingEffortSeconds,
@@ -674,7 +730,8 @@ internal static class ResourceLnsRunner
                     a.IncomingRoute?.RouteId,a.OutgoingRoute?.RouteId,ArrivalSeconds:a.ArrivalSeconds,DepartureSeconds:a.DepartureSeconds))).ToArray():null;
             var verificationClock=System.Diagnostics.Stopwatch.StartNew();
             var proof=Stages45JointVerifier.Verify(instance,candidate,policy,deadline,Math.Min(120,deadline()),output,id,
-                promotionSlots:0,preferredAssignments:assignments??candidate.VerifiedMicroAssignments,allowClosedQuotaRecovery:false);
+                promotionSlots:0,preferredAssignments:assignments??candidate.VerifiedMicroAssignments,allowClosedQuotaRecovery:false,
+                endpointOccupationSeconds:endpointSeconds);
             var tested = assignments is null ? candidate : candidate with { VerifiedMicroAssignments = assignments };
             ApplyAudit(tested, proof.AuditOutcome, proof.Canonical, id, proof.Status, finalAudit);
             if(proof.JointFeasible && proof.Readback?.Passed==true)retimingAttempts.ObserveVerification(verificationClock.Elapsed.TotalSeconds);
@@ -775,15 +832,18 @@ internal static class ResourceLnsRunner
                     verification.FastVerifyLastRollbackRound, verification.FastVerifyLastRollbackStatus });
             }
         }
-        void AcceptJoint(Stages45JointProof proof,int id)
+        void AcceptJoint(Stages45JointProof proof,int id,bool allowEquivalent=false)
         {
             if(!proof.JointFeasible || proof.Canonical is null || proof.Readback?.Passed!=true) return;
             var value=ServiceBusinessObjectiveEvaluator.Calculate(instance,proof.Canonical,policy);
-            if(objective is not null && !ResourceSpanObjectivePolicy.Better(value,objective)) return;
+            if(objective is not null && !ResourceSpanObjectivePolicy.Better(value,objective) &&
+                !(allowEquivalent && ResourceSpanObjectivePolicy.Key(value) == ResourceSpanObjectivePolicy.Key(objective))) return;
             joint=proof.Canonical;objective=value;
             if(firstJointRound is null)
             {
                 firstJointRound=id;firstJointSeconds=clock.Elapsed.TotalSeconds;qualityStarted=clock.Elapsed.TotalSeconds;
+                firstJointObjective=value;firstJointFingerprint=SnapshotFingerprint.Calculate(joint);
+                if (!options.DisableGlobalRetiming && !options.StopAtFirstJoint && options.ImproveQuality) firstLpStatus="UnknownInitialRetimingBudget";
                 verification.Accept(joint, strict:true);qualityStructures.Add(ResourceSearchPolicy.StructureKey(joint));
                 qualityTimetables.Add(ResourceSearchPolicy.TimetableKey(joint));
                 MasterSolutionSnapshotStore.Save(Path.Combine(output,"first_joint_feasible.snapshot.json"),instance.Meta.InstanceName,joint);
@@ -822,9 +882,35 @@ internal static class ResourceLnsRunner
                 joint is null?null:SnapshotFingerprint.Calculate(joint),Gap(),stopReason,firstJointRound,firstJointSeconds,
                 qualityRound,boundBudget.UsedSeconds,boundStatus,finalVerificationStatus, verification.FastVerifyPassButStrictRejectCount,
                 verification.FastVerifyFinalAuditBudgetExpired, verification.FastVerifyLastRollbackRound, verification.FastVerifyLastRollbackStatus,
-                fastCarrier?.BuildCount??0, fastCarrier?.RebuildCount??0, fastCarrier?.BuildSeconds??0);
+                fastCarrier?.BuildCount??0, fastCarrier?.RebuildCount??0, fastCarrier?.BuildSeconds??0,
+                options.DisableQuotaExpansion,options.DisableGlobalRetiming,neighborhoodMode,endpointSeconds,RuntimeProvenance.Capture(options.Workers,4));
+            Write("phase_contribution_breakdown.json", new
+            {
+                scope = "InternalRecourseStageBreakdown_NotExternalBaseline",
+                first_joint_feasible = new { status = firstJointObjective is null ? "NoJoint" : "Verified", value = Spr(firstJointObjective),
+                    fingerprint = firstJointFingerprint, seconds = firstJointSeconds },
+                first_fixed_structure_lp = new { status = firstLpStatus, value = Spr(firstLpObjective),
+                    fingerprint = firstLpFingerprint, seconds = firstLpSeconds },
+                final_joint_best = new { status = joint is null ? "NoJoint" : "Verified", value = Spr(objective),
+                    fingerprint = result.BestFingerprint, seconds = result.Seconds },
+                final_minus_first_joint = Difference(objective, firstJointObjective),
+                final_minus_first_lp = Difference(objective, firstLpObjective)
+            });
             Write("summary.json",result);return result;
         }
+    }
+
+    private static object? Spr(ServiceObjectiveVector? value) => value is null ? null
+        : new { S = value.GlobalSpanSeconds, P = value.ServicePenalty, R = value.RunningTimeSupplementSeconds };
+
+    private static object? Difference(ServiceObjectiveVector? left, ServiceObjectiveVector? right) => left is null || right is null ? null
+        : new { S = left.GlobalSpanSeconds - right.GlobalSpanSeconds, P = left.ServicePenalty - right.ServicePenalty,
+            R = left.RunningTimeSupplementSeconds - right.RunningTimeSupplementSeconds };
+
+    private static bool SameFixedStructure(MasterSolutionSnapshot first, MasterSolutionSnapshot second)
+    {
+        if (ResourceSearchPolicy.StructureKey(first) != ResourceSearchPolicy.StructureKey(second)) return false;
+        return (first.TrackOrders ?? []).ToHashSet().SetEquals(second.TrackOrders ?? []);
     }
 
     internal static int Run(string[] args)
@@ -843,8 +929,21 @@ internal static class ResourceLnsRunner
             UseAlns:args.Contains("--repair-alns"),CompactOutput:args.Contains("--repair-compact"),
             ResumeStrictJoint:args.Contains("--repair-resume-joint"),PriorElapsedSeconds:Number("--repair-prior-seconds=",0),
             ImproveQuality:args.Contains("--alns-quality-search") || args.Contains("--alns-span-improvements"),
-            GuideFeasibilitySpan:args.Contains("--alns-feasibility-span") || args.Contains("--alns-span-improvements")));
+            GuideFeasibilitySpan:args.Contains("--alns-feasibility-span") || args.Contains("--alns-span-improvements"),
+            EndpointOccupationSeconds:StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds,
+                args.Any(arg=>arg.StartsWith("--endpoint-occupation-seconds=",StringComparison.OrdinalIgnoreCase)) ?
+                    CheckerEndpointOccupationArgumentParser.Parse(args,"--endpoint-occupation-seconds=") : null),
+            DisableQuotaExpansion:args.Contains("--disable-quota-expansion"),DisableGlobalRetiming:args.Contains("--disable-global-retiming"),
+            RandomTrainNeighborhood:args.Contains("--random-train-neighborhood"),Workers:RuntimeProvenance.ParseWorkers(args)));
         Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(result));return result.Status is "Error" or "ResumeStrictVerificationFailed"?2:0;
+    }
+
+    /// <summary>Validates causal comparison arms before a run chooses its neighborhood and retiming policy.</summary>
+    internal static void ValidateAblations(bool useAlns,bool quotaControl,bool disableQuotaExpansion,bool disableGlobalRetiming,bool randomTrainNeighborhood)
+    {
+        int variants=(quotaControl?1:0)+(disableQuotaExpansion?1:0)+(disableGlobalRetiming?1:0)+(randomTrainNeighborhood?1:0);
+        if (variants > 1 || variants > 0 && !useAlns)
+            throw new ArgumentException("Select at most one quota or ALNS comparison arm and enable ALNS.");
     }
 
     internal static bool ValidImportedWitness(TimetablingInstance instance,MasterSolutionSnapshot snapshot)

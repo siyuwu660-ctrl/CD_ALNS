@@ -50,6 +50,21 @@ public static class StationEndpointOccupationPolicy
         };
     }
 
+    /// <summary>Resolves the endpoint contract for reading legacy or versioned snapshot evidence.</summary>
+    /// <param name="savedSeconds">Recorded duration, or null for legacy evidence.</param>
+    /// <param name="requestedSeconds">Optional caller override for legacy evidence.</param>
+    /// <returns>The explicit or recorded duration, defaulting to zero for legacy data.</returns>
+    /// <exception cref="InvalidDataException">The duration is invalid or the requested rule differs from recorded evidence.</exception>
+    public static int ResolveSavedSeconds(int? savedSeconds, int? requestedSeconds = null)
+    {
+        int effective = requestedSeconds ?? savedSeconds ?? DefaultSeconds;
+        if (effective is < 0 or > 86400 || savedSeconds is < 0 or > 86400)
+            throw new InvalidDataException("Endpoint occupation must be in [0, 86400] seconds.");
+        if (savedSeconds.HasValue && requestedSeconds.HasValue && savedSeconds.Value != requestedSeconds.Value)
+            throw new InvalidDataException($"Saved endpoint occupation {savedSeconds.Value}s differs from requested {requestedSeconds.Value}s.");
+        return effective;
+    }
+
     public static int ParseSeconds(string rawValue, string argumentName)
     {
         if (!int.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int seconds) ||
@@ -66,14 +81,13 @@ public static class StationEndpointOccupationPolicy
 
 public static class CheckerEndpointOccupationArgumentParser
 {
-    public static int Parse(IReadOnlyList<string> args, string prefix)
-    {
-        string? raw = args.FirstOrDefault(argument => argument.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
-        if (raw is null)
-        {
-            return StationEndpointOccupationPolicy.DefaultSeconds;
-        }
+    public static int Parse(IReadOnlyList<string> args, string prefix = "--endpoint-occupation-seconds=") =>
+        ParseOptional(args, prefix) ?? StationEndpointOccupationPolicy.DefaultSeconds;
 
-        return StationEndpointOccupationPolicy.ParseSeconds(raw[prefix.Length..].Trim(), prefix);
+    public static int? ParseOptional(IReadOnlyList<string> args, string prefix = "--endpoint-occupation-seconds=")
+    {
+        var values = args.Where(argument => argument.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (values.Length > 1) throw new ArgumentException($"Duplicate endpoint option: {prefix}");
+        return values.Length == 0 ? null : StationEndpointOccupationPolicy.ParseSeconds(values[0][prefix.Length..].Trim(), prefix);
     }
 }

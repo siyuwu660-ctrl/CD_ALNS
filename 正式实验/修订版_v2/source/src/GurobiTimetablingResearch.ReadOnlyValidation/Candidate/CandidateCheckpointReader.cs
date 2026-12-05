@@ -11,7 +11,7 @@ public static class CandidateCheckpointReader
     ["objectiveValue", "arrivalSecondsByStopId", "departureSecondsByStopId", "stopByStopId", "sectionPrecedenceByKey", "stationEventPrecedenceByKey", "admittedTrainIndices", "runningTimeSupplementSecondsByKey", "verifiedMicroAssignments"];
 
     private static readonly HashSet<string> AllowedSnapshot = new(
-    [.. RequiredSnapshot, "businessObjective", "solutionRole", "boundReport", "trackOrders"], StringComparer.Ordinal);
+    [.. RequiredSnapshot, "businessObjective", "solutionRole", "boundReport", "trackOrders", "endpointOccupationSeconds"], StringComparer.Ordinal);
 
     private static readonly string[] RequiredWitness =
     ["stationName", "requirementId", "trainIndex", "isStop", "trackName", "incomingRouteId", "outgoingRouteId", "candidateSnapshotFingerprint", "arrivalSeconds", "departureSeconds", "verificationScope"];
@@ -78,6 +78,9 @@ public static class CandidateCheckpointReader
         }
 
         ReadOnlyCandidate? candidate = ParseCandidate(snapshot, $"$.{snapshotProperty}", findings);
+        if (candidate?.EndpointOccupationSeconds is int nestedEndpoint && nestedEndpoint != endpoint)
+            findings.Add(new CandidateEvidenceFinding("ERROR", "ENDPOINT_OCCUPATION_MISMATCH", $"$.{snapshotProperty}.endpointOccupationSeconds",
+                "Snapshot and checkpoint record different endpoint occupation durations."));
         return new CandidateCheckpointDocument(canonicalPath, schema, instance, transition, declaredFingerprint, endpoint, source, ratio, candidate, findings, ignoredRoot);
     }
 
@@ -94,7 +97,8 @@ public static class CandidateCheckpointReader
         List<CandidateEvidenceFinding> findings = [];
         if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Expected a standalone snapshot object.");
         DetectDuplicateProperties(root, "$", findings);
-        if (ReadOptionalInt(root, "formatVersion", "$", findings) is not (>= 1 and <= 6) ||
+        int? formatVersion = ReadOptionalInt(root, "formatVersion", "$", findings);
+        if (formatVersion is not (>= 1 and <= 7) ||
             !string.Equals(ReadOptionalString(root, "instanceName", "$", findings), instanceName, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Standalone snapshot format or dataset identity differs.");
         foreach (string required in RequiredSnapshot)
@@ -105,6 +109,8 @@ public static class CandidateCheckpointReader
         ReadOnlyCandidate? candidate = ParseCandidate(root, "$", findings);
         if (candidate is null || findings.Count != 0)
             throw new InvalidDataException($"Invalid standalone snapshot: {string.Join(" | ", findings.Select(f => f.Code + ": " + f.Message))}");
+        if (formatVersion >= 7 && candidate.EndpointOccupationSeconds is null)
+            throw new InvalidDataException("Version 7 snapshots require endpoint occupation metadata.");
         if (candidate.SectionPrecedenceByKey.Values.Concat(candidate.StationEventPrecedenceByKey.Values).Any(value => value is not (0 or 1)))
             throw new InvalidDataException("A saved precedence value is not binary.");
         return candidate;
@@ -121,12 +127,15 @@ public static class CandidateCheckpointReader
         Dictionary<string, double>? supplements = ReadDoubleDictionary(snapshot, "runningTimeSupplementSecondsByKey", location, findings);
         int[]? trains = ReadIntArray(snapshot, "admittedTrainIndices", location, findings);
         List<ReadOnlyWitness>? witnesses = ReadWitnesses(snapshot, location, findings);
+        int? endpoint = ReadOptionalInt(snapshot, "endpointOccupationSeconds", location, findings);
+        if (endpoint is < 0 or > 86400)
+            findings.Add(new("ERROR", "ENDPOINT_OCCUPATION_INVALID", location, "Endpoint occupation must be in [0, 86400] seconds."));
         if (objective is null || arrivals is null || departures is null || stops is null || section is null || station is null || supplements is null || trains is null || witnesses is null)
         {
             return null;
         }
         return new ReadOnlyCandidate(objective.Value, arrivals, departures, stops, section, station, trains, supplements, witnesses,
-            ReadTrackOrders(snapshot, location, findings));
+            ReadTrackOrders(snapshot, location, findings), endpoint);
     }
 
     /// <summary>Read explicit physical track orders while preserving legacy snapshots with no order evidence.</summary>

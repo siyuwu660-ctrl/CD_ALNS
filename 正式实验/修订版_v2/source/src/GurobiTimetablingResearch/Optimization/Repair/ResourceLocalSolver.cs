@@ -3,7 +3,7 @@ using GurobiTimetablingResearch.Domain;
 
 namespace GurobiTimetablingResearch.Optimization;
 
-internal sealed record ResourceLocalOptions(double Seconds,string LogPath,int Seed=0,bool RequireZeroMicro=false,double DiagnosticSeconds=5,bool BoundedAlnsConstruction=false,ResourceGuidanceCaps? Guidance=null,bool ExploreStructure=false,bool AdaptiveQualityBudget=false,bool StopAtZeroMicro=false,double? QualityPatienceSeconds=null)
+internal sealed record ResourceLocalOptions(double Seconds,string LogPath,int Seed=0,bool RequireZeroMicro=false,double DiagnosticSeconds=5,bool BoundedAlnsConstruction=false,ResourceGuidanceCaps? Guidance=null,bool ExploreStructure=false,bool AdaptiveQualityBudget=false,bool StopAtZeroMicro=false,double? QualityPatienceSeconds=null, int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
 {
     /// <summary>Stops after building and measuring the local model, before any optimization.</summary>
     internal bool BuildOnly { get; init; }
@@ -44,6 +44,8 @@ internal static class ResourceLocalSolver
         ResourceNeighborhood neighborhood,ResourceConflictProfile profile,ResourceLocalOptions options,Func<double>? remaining=null)
     {
         if(!double.IsFinite(options.Seconds) || options.Seconds<=0 || options.Seed<0) throw new ArgumentOutOfRangeException(nameof(options));
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds,options.EndpointOccupationSeconds);
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(profile.EndpointOccupationSeconds,options.EndpointOccupationSeconds);
         if(options.QualityPatienceSeconds is double patience && (!options.AdaptiveQualityBudget || !double.IsFinite(patience) || patience<=0))
             throw new ArgumentException("Quality patience requires a positive adaptive quality budget.");
         var clock=System.Diagnostics.Stopwatch.StartNew();
@@ -71,7 +73,7 @@ internal static class ResourceLocalSolver
                     requirements.Add(StationLevelMicroFeasibilitySlave.BuildRequirementForMode(instance,train,stop,mode,
                         snapshot.ArrivalSecondsByStopId[stop.StopId],snapshot.DepartureSecondsByStopId[stop.StopId]));
             }
-            var augmentation=StationMicroRepairModelAugmenter.Apply(view,requirements,StationEndpointOccupationPolicy.DefaultSeconds,variablePrefix:prefix,remaining:Left,
+            var augmentation=StationMicroRepairModelAugmenter.Apply(view,requirements,options.EndpointOccupationSeconds,variablePrefix:prefix,remaining:Left,
                 maximumRows:options.BoundedAlnsConstruction?MaximumMicroRows-microRows:null,
                 maximumAlternatives:options.BoundedAlnsConstruction?MaximumMicroIntegers-microIntegers:null,fixedSectionOrders:fixedSectionOrders);
             augmentations.Add(augmentation);
@@ -245,7 +247,7 @@ internal static class ResourceLocalSolver
         }
         var rebuiltStations = augmentations.SelectMany(a => a.ChoiceBindings).Select(choice => choice.StationName)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        candidate = candidate with { TrackOrders = (snapshot.TrackOrders ?? []).Where(order => !rebuiltStations.Contains(order.StationId))
+        candidate = candidate with { EndpointOccupationSeconds = options.EndpointOccupationSeconds, TrackOrders = (snapshot.TrackOrders ?? []).Where(order => !rebuiltStations.Contains(order.StationId))
             .Concat(augmentations.SelectMany(a => a.CaptureSelectedTrackOrders())).ToArray() };
         return new("UnverifiedResourceCandidate",candidate,slacks.Sum(s=>s.X),built,solve.Elapsed.TotalSeconds,native,
             local.Audit,microRows,microIntegers,polishSeconds,recoverySeconds,retried,numerical,

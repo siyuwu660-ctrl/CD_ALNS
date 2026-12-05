@@ -5,7 +5,11 @@ namespace GurobiTimetablingResearch.Optimization;
 /// <summary>Build adaptive conflict neighborhoods for the shared local MIP repair.</summary>
 /// <param name="instance">Original visits, topology and structural stop domains.</param>
 /// <param name="quotaControl">Whether ordinary proximity fills the measured quota support slots.</param>
-internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, bool quotaControl = false)
+/// <param name="disableQuotaExpansion">Whether quota-driven releases are omitted.</param>
+/// <param name="randomTrainNeighborhood">Whether train selection is uniform within the selected size tier.</param>
+/// <param name="seed">Run seed used for repeatable random train samples.</param>
+internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, bool quotaControl = false,
+    bool disableQuotaExpansion = false, bool randomTrainNeighborhood = false, int seed = 0)
 {
     private readonly Dictionary<ResourceAlnsAction,ResourceNeighborhood> prepared=[];
     internal IReadOnlyList<ResourceTightLink> BlockingLinks { get; set; }=[];
@@ -29,6 +33,17 @@ internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, boo
         prepared.Clear();preparedSnapshot=snapshot;preparedProfile=profile;preparedRound=round;preparedQuality=quality;
         preparedRadiusCap=FeasibilityRadiusCap;
         int maximum=seconds>=60?3:seconds>=25?2:1;
+        if (randomTrainNeighborhood)
+        {
+            for (int scale = 1; scale <= maximum; scale++)
+            foreach (var direction in new[] { ResourceAlnsOperator.Joint, ResourceAlnsOperator.Time, ResourceAlnsOperator.Quota, ResourceAlnsOperator.Boundary })
+            {
+                var action = new ResourceAlnsAction(direction, scale);
+                var sample = RandomTrainNeighborhood.Build(instance, snapshot, seed, round, action, quality, FeasibilityRadiusCap, remaining);
+                if (!prepared.Where(pair => pair.Key.Scale == scale).Any(pair => Same(pair.Value, sample))) prepared.Add(action, sample);
+            }
+            return prepared.Keys.ToArray();
+        }
         for(int scale=1;scale<=maximum;scale++)
         {
             var joint=new ResourceAlnsAction(ResourceAlnsOperator.Joint,scale);
@@ -58,6 +73,8 @@ internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, boo
             ReferenceEquals(profile,preparedProfile) && round==preparedRound && quality==preparedQuality &&
             FeasibilityRadiusCap==preparedRadiusCap && prepared.TryGetValue(action,out var cached))
             return cached;
+        if (randomTrainNeighborhood)
+            return RandomTrainNeighborhood.Build(instance, snapshot, seed, round, action, quality, FeasibilityRadiusCap, remaining);
         var core=Original(snapshot,profile,round,action.Operator==ResourceAlnsOperator.Legacy?stagnation:Regime(action.Scale),quality,remaining,
             legacy:action.Operator==ResourceAlnsOperator.Legacy);
         var result=action.Operator is ResourceAlnsOperator.Joint or ResourceAlnsOperator.Legacy?core:
@@ -82,8 +99,9 @@ internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, boo
     {
         if(FeasibilityRadiusCap is double invalid && (!double.IsFinite(invalid) || invalid<=0))
             throw new ArgumentOutOfRangeException(nameof(FeasibilityRadiusCap));
-        var core=quality?ResourceSpanNeighborhood.Select(instance,snapshot,round,regime,remaining,allowStopChanges:legacy?null:true, quotaControl: quotaControl):
-            ResourceNeighborhood.Select(instance,snapshot,profile,round,regime,remaining, prioritizeOvertaking: true, quotaControl: quotaControl);
+        var core=quality?ResourceSpanNeighborhood.Select(instance,snapshot,round,regime,remaining,allowStopChanges:legacy?null:true, quotaControl: quotaControl, disableQuotaExpansion: disableQuotaExpansion):
+            ResourceNeighborhood.Select(instance,snapshot,profile,round,regime,remaining, prioritizeOvertaking: true, quotaControl: quotaControl,
+                disableQuotaExpansion: disableQuotaExpansion);
         return !quality && FeasibilityRadiusCap is double cap
             ?core with {RadiusSeconds=Math.Min(core.RadiusSeconds??cap,cap)}:core;
     }
@@ -100,7 +118,7 @@ internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, boo
             ResourceAlnsOperator.Quota=>Quota(snapshot,profile,core,scale,remaining),
             ResourceAlnsOperator.Boundary=>Boundary(snapshot,profile,core,scale,remaining),
             ResourceAlnsOperator.Blocking=>ResourceTightSupport.ExpandWithQuota(instance,snapshot,core,BlockingLinks,scale,remaining,
-                fromReleasedEvents:!quality, quotaControl: quotaControl),
+                fromReleasedEvents:!quality, quotaControl: quotaControl, disableQuotaExpansion: disableQuotaExpansion),
             _=>throw new ArgumentOutOfRangeException(nameof(direction))
         };
 
@@ -113,6 +131,7 @@ internal sealed class ResourceAlnsNeighborhood(TimetablingInstance instance, boo
     /// <returns>The stop-focused scope, or null if no decisions can be changed.</returns>
     private ResourceNeighborhood? Quota(MasterSolutionSnapshot snapshot,ResourceConflictProfile profile,ResourceNeighborhood core,int scale,Func<double>? remaining)
     {
+        if (disableQuotaExpansion) return null;
         var support = QuotaAblation.Expand(instance, snapshot, core.SeedStopIds.Concat(core.FreeStopIds),
             new[]{32,48,64}[scale-1], new[]{12,20,32}[scale-1], remaining, quotaControl);
         CheckBudget(remaining);

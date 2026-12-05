@@ -22,8 +22,11 @@ internal sealed record JhFromZeroOptions(string OutputDirectory,double TotalSeco
     double ReserveSeconds=1800,int Seed=0,double ColdSolveSeconds=1800,double MacroRepairSeconds=1800,
     double MacroIterationSeconds=180,double FeasibilityIterationSeconds=150,double QualityIterationSeconds=600,
     double TargetRelativeGap=.01,double BoundPassSeconds=1800,double BoundTotalSeconds=21600,int BoundEveryQualityRounds=10,int JointMaxRounds=100000,bool UseAlns=false,bool StopAtFirstJoint=false,bool CompactOutput=false,
-    bool RobustMacroInitialization=true,JhMacroRecoverySettings? MacroRecovery=null,bool ImproveQuality=false,bool GuideFeasibilitySpan=false,bool DisableMacroAlns=false,MacroAlnsSettings? MacroAlns=null, bool QuotaControl = false);
-internal sealed record JhFromZeroResult(string Status,bool CompleteMacroFeasible,double Seconds,ResourceRunResult? Joint);
+    bool RobustMacroInitialization=true,JhMacroRecoverySettings? MacroRecovery=null,bool ImproveQuality=false,bool GuideFeasibilitySpan=false,bool DisableMacroAlns=false,MacroAlnsSettings? MacroAlns=null, bool QuotaControl = false,
+    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds, bool DisableQuotaExpansion=false,
+    bool DisableGlobalRetiming=false, bool RandomTrainNeighborhood=false, int Workers=1);
+internal sealed record JhFromZeroResult(string Status,bool CompleteMacroFeasible,double Seconds,ResourceRunResult? Joint,object? RuntimeProvenance=null, bool DisableQuotaExpansion=false,
+    bool DisableGlobalRetiming=false,string NeighborhoodMode="ConflictDriven",int EndpointOccupationSeconds=0);
 internal static class JhFromZeroRunner
 {
     /// <summary>Build a macro timetable from original input, then run the configured joint repair and quality search.</summary>
@@ -35,6 +38,9 @@ internal static class JhFromZeroRunner
     {
         if((options.ImproveQuality || options.GuideFeasibilitySpan) && !options.UseAlns)
             throw new ArgumentException("Search improvements require ALNS.");
+        ResourceLnsRunner.ValidateAblations(options.UseAlns,options.QuotaControl,options.DisableQuotaExpansion,options.DisableGlobalRetiming,options.RandomTrainNeighborhood);
+        string neighborhoodMode=options.RandomTrainNeighborhood?"RandomTrainBaseline":"ConflictDriven";
+        int endpointSeconds=StationEndpointOccupationPolicy.ResolveSavedSeconds(null,options.EndpointOccupationSeconds);
         var budget=new JhFromZeroBudget(options.TotalSeconds,options.MacroSeconds,options.ReserveSeconds);
         if(new[]{options.ColdSolveSeconds,options.MacroRepairSeconds,options.MacroIterationSeconds,
             options.FeasibilityIterationSeconds,options.QualityIterationSeconds,options.BoundPassSeconds}.Any(v=>!double.IsFinite(v) || v<=0) ||
@@ -78,7 +84,7 @@ internal static class JhFromZeroRunner
                 string relative=Path.GetRelativePath(output,Path.GetFullPath(path));
                 if(Path.IsPathRooted(relative) || relative==".." || relative.StartsWith(".."+Path.DirectorySeparatorChar,StringComparison.Ordinal))
                     throw new InvalidDataException("Continuation input must originate in this run.");
-                var snapshot=MasterSolutionSnapshotStore.Load(path,instance.Meta.InstanceName,trainIds);
+                var snapshot=MasterSolutionSnapshotStore.Load(path,instance.Meta.InstanceName,trainIds) with { EndpointOccupationSeconds=endpointSeconds };
                 var diagnosis=DirectedCandidateDiagnostics.Analyze(instance,snapshot);
                 loaded.Add(new(snapshot,path,DirectedRepairRunner.Score(diagnosis),diagnosis.Conflicts.Count,diagnosis.UnresolvedLongDwellStopIds.Count));
             }
@@ -114,7 +120,9 @@ internal static class JhFromZeroRunner
             emptyCandidateGenerationPolicy="GlobalBudget_InitialSolveTimes1_2_4_4_RepairAndVerificationReserved",
             macroCheckpointIsHardLimit=false,initialCandidateRounds=3,macroPairBaseLimit=160,macroPairMaximum=640,catastrophicTrialScoreMultiplier=4,
             macroTemplateReuseEnabled=macroTemplate is not null,buildFailureLimit=3,repairBudgetPolicy="MeasuredBuildPlusSolve_WithinGlobalWallBudget",
-            budgetSemantics="Wall clock incl build/check, synchronous native overhead may overshoot" });
+            budgetSemantics="Wall clock incl build/check, synchronous native overhead may overshoot",
+            neighborhoodMode,endpointOccupationSeconds=endpointSeconds,options.DisableQuotaExpansion,options.DisableGlobalRetiming,
+            runtimeProvenance=RuntimeProvenance.Capture(options.Workers,4) });
         try
         {
             Directory.CreateDirectory(Path.Combine(output,"01_macro"));
@@ -144,7 +152,7 @@ internal static class JhFromZeroRunner
                     int seed=generation?.Seed??options.Seed+attempt-1;
                     Event("ColdMacroCandidate",new { coldDir,total,solve,seed,generation=generation?.Index,candidateImprovementRounds=3 });
                     var cold=BottleneckExperimentRunner.Solve(instance,new(coldDir,total,solve,reserve,
-                        Seed:seed,SafeSparse:true,SoftWindows:true,MacroCandidateRounds:3));
+                        Seed:seed,SafeSparse:true,SoftWindows:true,MacroCandidateRounds:3,EndpointOccupationSeconds:endpointSeconds));
                     Event("ColdCandidateFinished",cold);Checkpoint();
                     if(cold.Status=="Error") { status="ErrorColdGeneration";break; }
                     var generated=RetainCandidates(Directory.GetFiles(coldDir,"candidate_*.snapshot.json").Order(StringComparer.Ordinal));
@@ -181,7 +189,7 @@ internal static class JhFromZeroRunner
                     ComponentClosure:true,StopAtFirstCompleteMacro:true,BoundedMacroSearch:true,MacroSweepOffset:repairSweep,MacroState:repairState,
                     MacroStagnationRounds:recovery is null?0:recoverySettings.StagnationRounds,
                     UseMacroAlns:options.UseAlns && !options.DisableMacroAlns,MacroAlns:options.MacroAlns,
-                    ClosedQuotaRecoveryAttempts:closedQuotaRecoveryAttempts),macroTemplate);
+                    ClosedQuotaRecoveryAttempts:closedQuotaRecoveryAttempts,EndpointOccupationSeconds:endpointSeconds),macroTemplate);
                 Event("MacroRepairFinished",repair);Checkpoint();
                 if(repair.Status=="Error") { status="ErrorMacroRepair";break; }
                 var repaired=RetainCandidates(Directory.GetFiles(repairDir,"best_working.snapshot.json"));
@@ -197,7 +205,7 @@ internal static class JhFromZeroRunner
                 string completePath=Path.Combine(repairDir,"complete_macro.snapshot.json");
                 if(!repair.CompleteMacroFeasible || !File.Exists(completePath)) continue;
                 macro=MasterSolutionSnapshotStore.Load(completePath,instance.Meta.InstanceName,instance.Trains.Select(t=>t.TrainIndex).ToHashSet())
-                    with { VerifiedMicroAssignments=null,BoundReport=null,SolutionRole=TimetableSolutionRole.WorkingSolution };
+                    with { VerifiedMicroAssignments=null,BoundReport=null,SolutionRole=TimetableSolutionRole.WorkingSolution, EndpointOccupationSeconds=endpointSeconds };
                 MasterSolutionSnapshotStore.Save(Path.Combine(output,"complete_macro.snapshot.json"),instance.Meta.InstanceName,macro);
                 Write("macro_handoff.json",new { source=completePath,fingerprint=SnapshotFingerprint.Calculate(macro),
                     seconds=clock.Elapsed.TotalSeconds,fromThisRunOnly=true,importedMicroAssignments=0 });
@@ -216,13 +224,16 @@ internal static class JhFromZeroRunner
                         BoundTotalSeconds:options.BoundTotalSeconds,BoundEveryQualityRounds:options.BoundEveryQualityRounds,
                         QualityIterationSeconds:options.QualityIterationSeconds,UseAlns:options.UseAlns,CompactOutput:options.CompactOutput,
                         ImproveQuality:options.ImproveQuality,GuideFeasibilitySpan:options.GuideFeasibilitySpan,
-                        PriorElapsedSeconds: clock.Elapsed.TotalSeconds, QuotaControl: options.QuotaControl));
+                        PriorElapsedSeconds: clock.Elapsed.TotalSeconds, QuotaControl: options.QuotaControl,
+                        EndpointOccupationSeconds:endpointSeconds,DisableQuotaExpansion:options.DisableQuotaExpansion,
+                        DisableGlobalRetiming:options.DisableGlobalRetiming,RandomTrainNeighborhood:options.RandomTrainNeighborhood,Workers:options.Workers));
                     status=joint.Status;Event("JointAndSpanFinished",joint);
                 }
             }
         }
         catch(Exception ex) { status="Error";Write("error.json",new { exception=ex.ToString(),attempt,seconds=clock.Elapsed.TotalSeconds }); }
-        var result=new JhFromZeroResult(status,macro is not null,clock.Elapsed.TotalSeconds,joint);
+        var result=new JhFromZeroResult(status,macro is not null,clock.Elapsed.TotalSeconds,joint,RuntimeProvenance.Capture(options.Workers,4),
+            options.DisableQuotaExpansion,options.DisableGlobalRetiming,neighborhoodMode,endpointSeconds);
         Write("run_summary.json",result);Event("Finished",result);return result;
     }
     internal static int Run(string[] args)
@@ -245,7 +256,10 @@ internal static class JhFromZeroRunner
             CompactOutput:args.Contains("--from-zero-compact"),
             RobustMacroInitialization:!args.Contains("--from-zero-legacy-macro"),
             ImproveQuality:args.Contains("--alns-quality-search") || args.Contains("--alns-span-improvements"),
-            GuideFeasibilitySpan:args.Contains("--alns-feasibility-span") || args.Contains("--alns-span-improvements")) );
+            GuideFeasibilitySpan:args.Contains("--alns-feasibility-span") || args.Contains("--alns-span-improvements"),
+            EndpointOccupationSeconds:CheckerEndpointOccupationArgumentParser.Parse(args,"--endpoint-occupation-seconds="),
+            DisableQuotaExpansion:args.Contains("--disable-quota-expansion"),DisableGlobalRetiming:args.Contains("--disable-global-retiming"),
+            RandomTrainNeighborhood:args.Contains("--random-train-neighborhood"),Workers:RuntimeProvenance.ParseWorkers(args)));
         Console.WriteLine(JsonSerializer.Serialize(result));return result.Status.StartsWith("Error",StringComparison.Ordinal)?2:0;
     }
 }

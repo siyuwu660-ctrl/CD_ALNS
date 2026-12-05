@@ -38,7 +38,7 @@ internal static class SavedJointSnapshotVerifier
         string snapshotPath,
         string outputDirectory,
         double runningTimeSupplementRatio,
-        int endpointOccupationSeconds,Func<double>? remainingSeconds=null,ServiceWindowPolicy? serviceWindows=null)
+        int? endpointOccupationSeconds=null,Func<double>? remainingSeconds=null,ServiceWindowPolicy? serviceWindows=null)
     {
         ArgumentNullException.ThrowIfNull(instance);
         string fullSnapshotPath = Path.GetFullPath(snapshotPath);
@@ -49,6 +49,7 @@ internal static class SavedJointSnapshotVerifier
             fullSnapshotPath,
             instance.Meta.InstanceName,
             instance.Trains.Select(train => train.TrainIndex).ToHashSet());
+        int endpointSeconds = StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds, endpointOccupationSeconds);
         string candidateFingerprint = SnapshotFingerprint.Calculate(snapshot);
         int expectedAssignmentCount = instance.TrainStops.Count;
         IReadOnlyList<VerifiedMicroAssignmentWitness> assignments =
@@ -62,20 +63,20 @@ internal static class SavedJointSnapshotVerifier
             snapshot,
             runningTimeSupplementRatio,
             stationEdges: savedStationEdges,
-            endpointOccupationSeconds: endpointOccupationSeconds,remainingSeconds:remainingSeconds,serviceWindows:serviceWindows);
+            endpointOccupationSeconds: endpointSeconds,remainingSeconds:remainingSeconds,serviceWindows:serviceWindows);
         var fixedRequest = new MicroFeasibilitySlaveRequest(RemainingSeconds: remainingSeconds, FixedAssignments: assignments,
             TrackOrders: snapshot.TrackOrders, RequireTrackEvidence: true);
         StationLevelMicroFeasibilitySlaveResult stationAnalysis =
-            CheckerMicroValidationFactory.CreateSlave(endpointOccupationSeconds).Solve(carrier.Model, fixedRequest);
+            CheckerMicroValidationFactory.CreateSlave(endpointSeconds).Solve(carrier.Model, fixedRequest);
         MicroFeasibilityReport independentMicro =
-            CheckerMicroValidationFactory.CreateChecker(endpointOccupationSeconds).Validate(carrier.Model, fixedRequest);
+            CheckerMicroValidationFactory.CreateChecker(endpointSeconds).Validate(carrier.Model, fixedRequest);
         VerifiedMicroAssignmentValidationReport fixedValidation =
             VerifiedMicroAssignmentValidator.Validate(
                 instance,
                 snapshot,
                 assignments,
                 stationAnalysis,
-                endpointOccupationSeconds);
+                endpointSeconds);
         MacroMicroJointIdentityCheck identity = MacroMicroJointAcceptancePolicy.CheckIdentity(
             candidateFingerprint,
             instance.TrainStops.Select(stop => stop.StopId),
@@ -118,7 +119,7 @@ internal static class SavedJointSnapshotVerifier
             snapshotSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(fullSnapshotPath))),
             candidateFingerprint,
             runningTimeSupplementRatio,
-            endpointOccupationSeconds,
+            endpointOccupationSeconds = endpointSeconds,
             savedStationEventEdgeCount = savedStationEdges.Count,
             expectedAssignmentCount,
             savedAssignmentCount = assignments.Count,

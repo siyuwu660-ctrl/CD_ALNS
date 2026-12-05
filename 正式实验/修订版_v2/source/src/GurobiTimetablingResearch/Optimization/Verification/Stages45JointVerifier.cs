@@ -13,8 +13,10 @@ internal static class Stages45JointVerifier
         ServiceWindowPolicy policy,Func<double> remaining,double solveSeconds,string output,int round,
         int promotionSlots=3,int maximumAlternatives=800,int maximumConditionalRows=200000,bool promoteWitnessFailures=false,
         IReadOnlySet<string>? knownTimeCutIds=null,IReadOnlyList<PromotedMicroComponent>? retainedCoreComponents=null,bool batchResourceFeedback=false,IReadOnlyList<VerifiedMicroAssignmentWitness>? preferredAssignments=null,
-        bool allowClosedQuotaRecovery=true)
+        bool allowClosedQuotaRecovery=true,
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
     {
+        _ = StationEndpointOccupationPolicy.ResolveSavedSeconds(candidate.EndpointOccupationSeconds, endpointOccupationSeconds);
         var clock=System.Diagnostics.Stopwatch.StartNew();
         if(allowClosedQuotaRecovery && ClosedQuotaCandidateRecovery.HasViolation(instance,candidate) && remaining()>0)
         {
@@ -36,8 +38,8 @@ internal static class Stages45JointVerifier
             Path.Combine(output,$"round_{round:D3}_complete.log"),(model,canonical)=>
             {
                 var request=new MicroFeasibilitySlaveRequest(RemainingSeconds:remaining,FixedAssignments:preferredAssignments, TrackOrders:candidate.TrackOrders);
-                var slave=CheckerMicroValidationFactory.CreateSlave(StationEndpointOccupationPolicy.DefaultSeconds).Solve(model,request);
-                var independent=CheckerMicroValidationFactory.CreateChecker(StationEndpointOccupationPolicy.DefaultSeconds).Validate(model,request);
+                var slave=CheckerMicroValidationFactory.CreateSlave(endpointOccupationSeconds).Solve(model,request);
+                var independent=CheckerMicroValidationFactory.CreateChecker(endpointOccupationSeconds).Validate(model,request);
                 if(knownTimeCutIds is not null)
                 {
                     string source=SnapshotFingerprint.Calculate(canonical);
@@ -68,8 +70,8 @@ internal static class Stages45JointVerifier
                 {
                     if(remaining()<=0 || deferPromotion || repairs.Count>=promotionSlots) break;
                     var buildClock=System.Diagnostics.Stopwatch.StartNew();
-                    var build=knownTimeCutIds is not null?DirectedMicroCoreBuilder.Build(model,station,round,retainedCoreComponents):
-                        ValidityFirstHotspotComponentBuilder.BuildCompleteStationComponent(model,station.StationName,StationEndpointOccupationPolicy.DefaultSeconds,round,
+                    var build=knownTimeCutIds is not null?DirectedMicroCoreBuilder.Build(model,station,round,retainedCoreComponents,endpointOccupationSeconds: endpointOccupationSeconds):
+                        ValidityFirstHotspotComponentBuilder.BuildCompleteStationComponent(model,station.StationName,endpointOccupationSeconds,round,
                             "stages45_original_resource_repair_restricted_search");
                     var estimate=build.Component is null?null:PromotedMicroCompactRelationEstimator.Estimate(build.Component.Requirements,
                         (a,b)=>instance.TryGetRouteHeadwayRule(a,b,out _));
@@ -85,7 +87,7 @@ internal static class Stages45JointVerifier
                     canonical = canonical with { TrackOrders = slave.StationResults.SelectMany(station =>
                         StationRouteTrackAssignmentSolver.CaptureOrders(station.StationName, station.AssignmentResult.SelectedAlternatives,
                             (leading, following) => instance.TryGetRouteHeadwayRule(leading, following, out var rule) ? rule!.MinHeadwaySeconds : null)).ToArray() };
-                var fixedCheck=VerifiedMicroAssignmentValidator.Validate(instance,canonical,assignments,slave,StationEndpointOccupationPolicy.DefaultSeconds);
+                var fixedCheck=VerifiedMicroAssignmentValidator.Validate(instance,canonical,assignments,slave,endpointOccupationSeconds);
                 var identity=MacroMicroJointAcceptancePolicy.CheckIdentity(fingerprint,instance.TrainStops.Select(s=>s.StopId),assignments);
                 var witnessErrors=fixedCheck.Findings.Where(f=>f.Code!="missing_saved_witness").ToArray();
                 var failedStations=slave.StationResults.Where(s=>s.AssignmentResult.Status!=MicroSolveStatus.Feasible || !s.IsFeasible)
@@ -110,7 +112,7 @@ internal static class Stages45JointVerifier
                     {
                         if(remaining()<=0 || repairs.Count>=promotionSlots) break;
                         if(repairs.Any(c=>c.StationName.Equals(station,StringComparison.OrdinalIgnoreCase))) continue;
-                        var build=ValidityFirstHotspotComponentBuilder.BuildCompleteStationComponent(model,station,StationEndpointOccupationPolicy.DefaultSeconds,round,
+                        var build=ValidityFirstHotspotComponentBuilder.BuildCompleteStationComponent(model,station,endpointOccupationSeconds,round,
                             "directed_saved_witness_repair_restricted_search");
                         var estimate=build.Component is null?null:PromotedMicroCompactRelationEstimator.Estimate(build.Component.Requirements,
                             (a,b)=>instance.TryGetRouteHeadwayRule(a,b,out _));
@@ -128,7 +130,8 @@ internal static class Stages45JointVerifier
                     independent.IsFeasible && independent.Conflicts.Count==0 && fixedCheck.IsValid && identity.IsValid &&
                     assignments.Count==instance.TrainStops.Count && remaining()>0)
                     joint=canonical with { VerifiedMicroAssignments=assignments,SolutionRole=TimetableSolutionRole.BestJointFeasibleSolution,
-                        ServiceObjective=ServiceBusinessObjectiveEvaluator.Calculate(instance,canonical,policy),BoundReport=null };
+                        ServiceObjective=ServiceBusinessObjectiveEvaluator.Calculate(instance,canonical,policy),BoundReport=null,
+                        EndpointOccupationSeconds=endpointOccupationSeconds };
             });
         Stages45Runner.Write(output,$"round_{round:D3}_complete.json",macro with { Snapshot=null });
         Stages45Runner.Write(output,$"round_{round:D3}_micro.json",evidence);
@@ -144,7 +147,7 @@ internal static class Stages45JointVerifier
         if(remaining()<=0) return Result(true,false,"UnknownBeforeReadback",macro.Snapshot,null, StrictCandidateAuditOutcome.BudgetExpired);
         try
         {
-            var readback=SavedJointSnapshotVerifier.Run(instance,path,Path.Combine(output,$"readback_{round:D3}"),.05,StationEndpointOccupationPolicy.DefaultSeconds,remaining,policy);
+            var readback=SavedJointSnapshotVerifier.Run(instance,path,Path.Combine(output,$"readback_{round:D3}"),.05,endpointOccupationSeconds,remaining,policy);
             var loaded=MasterSolutionSnapshotStore.Load(path,instance.Meta.InstanceName,instance.Trains.Select(t=>t.TrainIndex).ToHashSet());
             var expected=ServiceBusinessObjectiveEvaluator.Calculate(instance,joint,policy);
             bool sameObjective=loaded.ServiceObjective==expected && ServiceBusinessObjectiveEvaluator.Calculate(instance,loaded,policy)==expected;

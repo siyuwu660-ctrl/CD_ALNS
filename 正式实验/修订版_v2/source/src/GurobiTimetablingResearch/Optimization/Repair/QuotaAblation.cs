@@ -15,10 +15,11 @@ internal static class QuotaAblation
     /// <param name="control">Whether to select additional cells without using quota membership to rank them.</param>
     /// <returns>Selected expansion and the guided/control additions for auditing.</returns>
     internal static QuotaDependencyExpansion Expand(TimetablingInstance instance, MasterSolutionSnapshot anchor,
-        IEnumerable<string> seedStopIds, int maxStops, int maxTrains, Func<double>? remaining, bool control)
+        IEnumerable<string> seedStopIds, int maxStops, int maxTrains, Func<double>? remaining, bool control,
+        IReadOnlySet<int>? allowedTrains = null)
     {
         string[] seeds = seedStopIds.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        var guided = QuotaDependencySupport.Expand(instance, anchor, seeds, maxStops, maxTrains, remaining: remaining);
+        var guided = QuotaDependencySupport.Expand(instance, anchor, seeds, maxStops, maxTrains, remaining: remaining, allowedTrains: allowedTrains);
         var additions = guided.FreeTimeStopIds.Except(seeds, StringComparer.OrdinalIgnoreCase).ToArray();
         if (additions.Length == 0) return guided;
         var guidedEvidence = guided with { GuidedAdditions = additions, SelectedAdditions = additions };

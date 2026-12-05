@@ -11,7 +11,8 @@ namespace GurobiTimetablingResearch.Optimization;
 
 public sealed record Stages03Options(string OutputDirectory,double TotalSeconds=180,double IterationSeconds=30,
     int Radius=4,int BatchSize=50,bool BuildOnly=false,bool CompleteRelations=false,bool ServiceWindows=true,
-    IReadOnlyList<ServiceWindow>? ExplicitWindows=null);
+    IReadOnlyList<ServiceWindow>? ExplicitWindows=null,
+    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds);
 public sealed record Stages03Round(int Round,int Relations,int AddedEdges,double BuildSeconds,double ReduceSeconds,
     double SolveSeconds,double FixedCarrierSeconds,double CheckSeconds,double? FirstIncumbentSeconds,
     int? Violations,string Status,object Size,PartialDiscreteCompileAudit? Compact,double CompleteProofSeconds=0);
@@ -37,7 +38,7 @@ public static class Stages03Runner
         if (saved is not null)
         {
             if(Directory.Exists(output)) throw new IOException("Verification output must be a new directory.");
-            var verification=SavedJointSnapshotVerifier.Run(instance,saved,output,0.05,StationEndpointOccupationPolicy.DefaultSeconds);
+            var verification=SavedJointSnapshotVerifier.Run(instance,saved,output,0.05,CheckerEndpointOccupationArgumentParser.ParseOptional(args));
             Console.WriteLine(JsonSerializer.Serialize(verification,Json));
             return verification.Passed ? 0 : verification.InsufficientTrackOrderEvidenceOnly ? 3 : 2;
         }
@@ -45,7 +46,8 @@ public static class Stages03Runner
             ? JsonSerializer.Deserialize<List<ServiceWindow>>(File.ReadAllText(policyPath),Json) : null;
         Stages03Options options=new(output,Number("--stages-total-seconds=",180),Number("--stages-iteration-seconds=",30),
             checked((int)Number("--stages-radius=",4)),checked((int)Number("--stages-batch-size=",50)),
-            Flag("--stages-build-only"),Flag("--stages-complete-relations"),!Flag("--stages-disable-service-windows"),windows);
+            Flag("--stages-build-only"),Flag("--stages-complete-relations"),!Flag("--stages-disable-service-windows"),windows,
+            CheckerEndpointOccupationArgumentParser.Parse(args));
         var result=Solve(instance,options);
         Console.WriteLine($"Stages 0-3: status={result.Status}, full_macro={result.CompleteMacroFeasible}, joint_UB=False, wall_seconds={result.TotalSeconds:F3}");
         return result.Status=="Error"?2:0;
@@ -55,13 +57,15 @@ public static class Stages03Runner
     {
         if(!double.IsFinite(options.TotalSeconds) || options.TotalSeconds<=0 || !double.IsFinite(options.IterationSeconds) ||
             options.IterationSeconds<=0 || options.Radius<0 || options.BatchSize<=0) throw new ArgumentOutOfRangeException(nameof(options));
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(null,options.EndpointOccupationSeconds);
         string output=Path.GetFullPath(options.OutputDirectory);
         if(Directory.Exists(output)) throw new IOException($"Refusing to overwrite experiment directory: {output}");
         Directory.CreateDirectory(output);
         Stopwatch wall=Stopwatch.StartNew();
         ServiceWindowPolicy policy=ServiceWindowPolicy.Create(instance,new ServiceWindowOptions(options.ServiceWindows),options.ExplicitWindows);
         Write(output,"configuration.json",new { options,policy,policy.Identity,instance.Meta,
-            scope="OriginalHard",softPreferencesNeverPrune=true,globalUpperBound=(double?)null });
+            scope="OriginalHard",softPreferencesNeverPrune=true,globalUpperBound=(double?)null,
+            endpointOccupationSeconds=options.EndpointOccupationSeconds,includesStationTrackOccupation=false });
         Write(output,"static_audit.json",StaticAudit(instance));
         List<Stages03Round> rounds=[];
         Dictionary<string,SectionConflictEdgeRequest> added=new(StringComparer.OrdinalIgnoreCase);
@@ -139,7 +143,7 @@ public static class Stages03Runner
                         {
                             Stopwatch check=Stopwatch.StartNew();validation=new MasterSolutionValidator().Validate(model);check.Stop();checkSeconds=check.Elapsed.TotalSeconds;
                             Write(output,$"round_{round:D3}_validation.json",validation);
-                            seed=MasterSolutionSnapshot.Capture(model);
+                            seed=MasterSolutionSnapshot.Capture(model,endpointOccupationSeconds:options.EndpointOccupationSeconds);
                             objective=ServiceBusinessObjectiveEvaluator.Calculate(instance,seed,policy);
                             if(validation.IsFeasible && validation.Violations.Count==0)
                             {

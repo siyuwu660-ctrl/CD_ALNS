@@ -39,6 +39,8 @@ internal static class Program
         // --from-zero-no-macro-alns retains the explicit legacy macro control.
         if (args.Contains("--jh-from-zero", StringComparer.Ordinal))
             return JhFromZeroRunner.Run(args);
+        if (args.Contains("--sequential-upper-envelope", StringComparer.Ordinal))
+            return SequentialUpperEnvelopeRunner.Run(args);
         if (args.Contains("--resource-lns", StringComparer.Ordinal))
             return ResourceLnsRunner.Run(args);
         if (args.Contains("--directed-repair", StringComparer.Ordinal))
@@ -419,7 +421,8 @@ internal static class Program
             args, "--checker-loop-initial-neighborhood-level=") ?? 0;
         int checkerLoopEndpointOccupationSeconds = CheckerEndpointOccupationArgumentParser.Parse(
             args,
-            "--checker-loop-endpoint-occupation-seconds=");
+            args.Any(argument=>argument.StartsWith("--endpoint-occupation-seconds=",StringComparison.OrdinalIgnoreCase))
+                ? "--endpoint-occupation-seconds=" : "--checker-loop-endpoint-occupation-seconds=");
         string? checkerLoopRecourseWindowsRaw = ResolveOptionalStringArgument(args, "--checker-loop-recourse-windows-seconds=");
         string? checkerSecondaryTimeLimitRaw = ResolveOptionalStringArgument(args, "--checker-loop-secondary-time-limit-seconds=");
         double checkerSecondaryTimeLimitSeconds = checkerSecondaryTimeLimitRaw is null

@@ -67,7 +67,8 @@ internal sealed class ResourceQualityVerification
             .ThenBy(item => item.FollowingStopId, StringComparer.Ordinal);
         var selected = (candidate.VerifiedMicroAssignments ?? []).OrderBy(w => w.RequirementId, StringComparer.Ordinal)
             .Select(w => new { w.StationName, w.RequirementId, w.TrackName, w.IncomingRouteId, w.OutgoingRouteId });
-        byte[] physicalEvidence = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { selected, orders });
+        int endpointSeconds=candidate.EndpointOccupationSeconds ?? StationEndpointOccupationPolicy.DefaultSeconds;
+        byte[] physicalEvidence = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { selected, orders, endpointSeconds });
         return SnapshotFingerprint.Calculate(candidate) + "|" +
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(physicalEvidence));
     }
@@ -85,8 +86,11 @@ internal sealed class ResourceQualityVerification
     /// <param name="logPath">Native carrier log path.</param>
     /// <returns>An accepted working snapshot or the reason that it could not be accepted.</returns>
     internal static FastResourceVerification VerifyWorking(TimetablingInstance instance, PersistentMacroCandidateVerifier carrier,
-        MasterSolutionSnapshot candidate, ResourceConflictProfile profile, Func<double> remaining, string logPath)
+        MasterSolutionSnapshot candidate, ResourceConflictProfile profile, Func<double> remaining, string logPath,
+        int endpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds)
     {
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(candidate.EndpointOccupationSeconds, endpointOccupationSeconds);
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(profile.EndpointOccupationSeconds, endpointOccupationSeconds);
         MasterSolutionSnapshot? accepted = null;
         double microSeconds = 0;
         string microStatus = "FastFixedResourceRejected";
@@ -108,17 +112,16 @@ internal sealed class ResourceQualityVerification
                 var orders = profile.Stations.Values.SelectMany(station =>
                     StationRouteTrackAssignmentSolver.CaptureOrders(station.StationName, station.Assignments, Headway)).ToArray();
                 var saved = canonical with { VerifiedMicroAssignments = assignments, TrackOrders = orders,
-                    SolutionRole = TimetableSolutionRole.WorkingSolution, BoundReport = null };
-                int endpointSeconds = StationEndpointOccupationPolicy.DefaultSeconds;
+                    SolutionRole = TimetableSolutionRole.WorkingSolution, BoundReport = null, EndpointOccupationSeconds = endpointOccupationSeconds };
                 var fixedRequest = new MicroFeasibilitySlaveRequest(RemainingSeconds: remaining, FixedAssignments: assignments,
                     TrackOrders: orders, RequireTrackEvidence: true);
-                var stationCheck = CheckerMicroValidationFactory.CreateSlave(endpointSeconds).Solve(model, fixedRequest);
+                var stationCheck = CheckerMicroValidationFactory.CreateSlave(endpointOccupationSeconds).Solve(model, fixedRequest);
                 if (stationCheck.Status != MicroSolveStatus.Feasible || !stationCheck.IsFeasible || stationCheck.Conflicts.Count != 0)
                 {
                     if (remaining() <= 0) microStatus = "UnknownFastMicroBudget";
                     return;
                 }
-                var witness = VerifiedMicroAssignmentValidator.Validate(instance, saved, assignments, stationCheck, endpointSeconds);
+                var witness = VerifiedMicroAssignmentValidator.Validate(instance, saved, assignments, stationCheck, endpointOccupationSeconds);
                 if (witness.IsValid && remaining() > 0) accepted = saved;
             }
             finally

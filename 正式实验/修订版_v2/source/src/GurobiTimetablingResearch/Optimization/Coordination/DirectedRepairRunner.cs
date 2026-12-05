@@ -6,7 +6,8 @@ namespace GurobiTimetablingResearch.Optimization;
 internal sealed record DirectedRunOptions(string OutputDirectory,double TotalSeconds=7200,double IterationSeconds=180,
     double ReserveSeconds=600,int Seed=0,int MaxRounds=500,bool StopAtFirstJoint=false,bool ComponentClosure=false,int TrialRepairRounds=3,bool CoupledMicroRepair=false,
     bool StopAtFirstCompleteMacro=false,bool BoundedMacroSearch=false,int MacroPairLimit=160,int MacroSweepOffset=0,
-    DirectedMacroSearchState? MacroState=null,int MacroStagnationRounds=0,bool UseMacroAlns=false,MacroAlnsSettings? MacroAlns=null,ISet<string>? ClosedQuotaRecoveryAttempts=null);
+    DirectedMacroSearchState? MacroState=null,int MacroStagnationRounds=0,bool UseMacroAlns=false,MacroAlnsSettings? MacroAlns=null,ISet<string>? ClosedQuotaRecoveryAttempts=null,
+    int EndpointOccupationSeconds=StationEndpointOccupationPolicy.DefaultSeconds);
 internal sealed record DirectedMacroSearchState(SectionConflictEdgeRequest[] Edges,string[] TriedPatterns,
     int ExpansionLevel=0,int TimeoutStreak=0,int Stalls=0,MacroAlnsState? Alns=null,string[]? ClosedQuotaRecoverySignatures=null,
     double LastBuildSeconds=0,int ConsecutiveBuildBudgetFailures=0,int ActiveGuardVersion=0,MacroRepairContext? Context=null);
@@ -44,6 +45,8 @@ internal static class DirectedRepairRunner
             options.MacroState is { ExpansionLevel:<0 or >4 } || options.MacroState is { TimeoutStreak:<0 } || options.MacroState is { Stalls:<0 } ||
             options.MacroState is {ConsecutiveBuildBudgetFailures:<0} || options.MacroState is { } invalid && (!double.IsFinite(invalid.LastBuildSeconds) || invalid.LastBuildSeconds<0))
             throw new ArgumentException("Invalid directed repair budget.");
+        StationEndpointOccupationPolicy.ResolveSavedSeconds(candidate.EndpointOccupationSeconds,options.EndpointOccupationSeconds);
+        candidate=candidate with {EndpointOccupationSeconds=options.EndpointOccupationSeconds};
         string output=Path.GetFullPath(options.OutputDirectory);
         if(Directory.Exists(output)) throw new IOException("Refusing to overwrite repair evidence.");
         Directory.CreateDirectory(output);var wall=System.Diagnostics.Stopwatch.StartNew();
@@ -54,6 +57,7 @@ internal static class DirectedRepairRunner
         void Write(string name,object value)=>Stages45Runner.Write(output,name,value);
         var policy=ServiceWindowPolicy.Create(instance,new(true));
         Write("configuration.json",new { options,instance.Meta,policy,scope="RestrictedDirectedRepair",globalLowerBound=(double?)null,
+            endpointOccupationSeconds=options.EndpointOccupationSeconds,
             binarySha256=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(typeof(DirectedRepairRunner).Assembly.Location))),
             inputFingerprint=SnapshotFingerprint.Calculate(candidate),warning="Diagnosis and elastic incumbents are not full Macro or joint certificates." });
         var diagnosis=DirectedCandidateDiagnostics.Analyze(instance,candidate);Write("initial_diagnosis.json",diagnosis);
@@ -314,7 +318,7 @@ internal static class DirectedRepairRunner
                     new(Math.Min(iterationBudget,SearchRemaining()),Path.Combine(output,$"round_{round:D3}.log"),Elastic:best is null && !microMode,
                         Seed:options.Seed,MovementRadiusSeconds:movementRadius,FreeStopIds:freeStops,MaxStopChanges:stopChangeLimit,
                         FeasibilityFirst:options.CoupledMicroRepair && microMode,FixUnreleasedOrders:boundedMacro,FixAllOrders:macroAction?.Direction==MacroAlnsDirection.TimeOnly,
-                        StopAtZeroElastic:!sparseMacro,CapturePropagationIis:sparseMacro),micro.Values.ToArray(),timeCuts.Values.ToArray(),microMode,microMode && expansionLevel==0,boundedMacro?modelCache:null,localReleasedEdges);
+                        StopAtZeroElastic:!sparseMacro,CapturePropagationIis:sparseMacro,EndpointOccupationSeconds:options.EndpointOccupationSeconds),micro.Values.ToArray(),timeCuts.Values.ToArray(),microMode,microMode && expansionLevel==0,boundedMacro?modelCache:null,localReleasedEdges);
                 double localRepairSeconds=verifyInputBeforeRepair || repeated?0:repairClock.Elapsed.TotalSeconds;
                 lastBuildSeconds=Math.Max(lastBuildSeconds,repair.BuildSeconds);
                 if(options.CoupledMicroRepair && repair.IisGuidance is { } guidance)
@@ -460,7 +464,7 @@ internal static class DirectedRepairRunner
                         }
                         var proof=Stages45JointVerifier.Verify(instance,next,policy,VerificationRemaining,verificationBudget,output,round,options.CoupledMicroRepair?5:1,
                             promoteWitnessFailures:true,knownTimeCutIds:timeCuts.Keys.ToHashSet(),retainedCoreComponents:micro.Values.ToArray(),batchResourceFeedback:options.CoupledMicroRepair,
-                            allowClosedQuotaRecovery:false);
+                            allowClosedQuotaRecovery:false,endpointOccupationSeconds:options.EndpointOccupationSeconds);
                         verificationSeconds=verificationClock.Elapsed.TotalSeconds;
                         macroVerified=proof.CompleteMacro;complete|=proof.CompleteMacro;status=proof.Status;microTrains=proof.ConflictTrains.ToHashSet();
                         lastJointProgress=proof.JointProgress;
@@ -739,7 +743,9 @@ internal static class DirectedRepairRunner
             double Number(string prefix,double fallback)=>args.FirstOrDefault(a=>a.StartsWith(prefix,StringComparison.Ordinal)) is string text?
                 double.Parse(text[prefix.Length..],System.Globalization.CultureInfo.InvariantCulture):fallback;
             var result=Solve(instance,snapshot,new(output,Number("--repair-total=",7200),Number("--repair-iteration=",180),Number("--repair-reserve=",600),
-                checked((int)Number("--repair-seed=",0)),checked((int)Number("--repair-rounds=",500)),args.Contains("--repair-first-joint"),args.Contains("--repair-component-closure"),checked((int)Number("--repair-trial-rounds=",3)),args.Contains("--repair-coupled-micro")));
+                checked((int)Number("--repair-seed=",0)),checked((int)Number("--repair-rounds=",500)),args.Contains("--repair-first-joint"),args.Contains("--repair-component-closure"),checked((int)Number("--repair-trial-rounds=",3)),args.Contains("--repair-coupled-micro"),
+                EndpointOccupationSeconds:StationEndpointOccupationPolicy.ResolveSavedSeconds(snapshot.EndpointOccupationSeconds,
+                    CheckerEndpointOccupationArgumentParser.ParseOptional(args))));
             Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(result));return result.Status=="Error"?2:0;
         }
         if(Directory.Exists(output)) throw new IOException("Refusing to overwrite repair evidence.");
