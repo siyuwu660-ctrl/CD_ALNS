@@ -48,8 +48,8 @@ internal static class QuotaAblation
 
         // Slot shapes contain cardinalities only. Ordinary candidates are ranked by route position and event-time proximity.
         var ranks = instance.TrainStops.Where(stop => !seedIds.Contains(stop.StopId))
-            .Select(stop => new { Stop = stop, PositionDistance = seeds.Min(seed => Math.Abs(seed.StationOrder - stop.StationOrder)),
-                TimeDistance = seeds.Min(seed => Math.Abs(Clock(seed) - Clock(stop))) })
+            .Select(stop => new { Stop = stop, PositionDistance = seeds.Select(seed => Math.Abs(seed.StationOrder - stop.StationOrder)).DefaultIfEmpty(0).Min(),
+                TimeDistance = seeds.Select(seed => Math.Abs(Clock(seed) - Clock(stop))).DefaultIfEmpty(0).Min() })
             .OrderBy(item => item.PositionDistance).ThenBy(item => item.TimeDistance)
             .ThenBy(item => item.Stop.StopId, StringComparer.Ordinal)
             .Select(item => item.Stop).ToArray();

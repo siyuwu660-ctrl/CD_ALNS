@@ -3,7 +3,8 @@ using GurobiTimetablingResearch.Domain;
 namespace GurobiTimetablingResearch.Optimization;
 
 internal sealed record QuotaDependencyRow(string Key,IReadOnlyList<string> StopIds,int Count,int Lower,int Upper,
-    IReadOnlyDictionary<string,int> Contributions,IReadOnlySet<string> TimeCrossingStopIds)
+    IReadOnlyDictionary<string,int> Contributions,IReadOnlySet<string> TimeCrossingStopIds,
+    IReadOnlySet<string>? InWindowStopIds = null)
 {
     internal int Violation=>Math.Max(0,Lower-Count)+Math.Max(0,Count-Upper);
     internal int Slack=>Math.Min(Count-Lower,Upper-Count);
@@ -33,16 +34,19 @@ internal static class QuotaDependencySupport
                 .Where(s=>(s.StopRole==TrainStopRole.Origin?s.EarliestDepSeconds:s.EarliestArrSeconds)<=rule.EndTimeSeconds &&
                     (s.StopRole==TrainStopRole.Origin?s.LatestDepSeconds:s.LatestArrSeconds)>=rule.StartTimeSeconds ||
                     snapshot.StopByStopId[s.StopId]==1 && StationQuotaWindowPolicy.Contains(Time(s),rule.StartTimeSeconds,rule.EndTimeSeconds)).ToArray();
+            var inWindow = stops.Where(stop => StationQuotaWindowPolicy.Contains(Time(stop), rule.StartTimeSeconds,
+                rule.EndTimeSeconds)).Select(stop => stop.StopId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var contributions=stops.ToDictionary(s=>s.StopId,s=>snapshot.StopByStopId[s.StopId]==1 &&
-                StationQuotaWindowPolicy.Contains(Time(s),rule.StartTimeSeconds,rule.EndTimeSeconds)?1:0,StringComparer.OrdinalIgnoreCase);
+                inWindow.Contains(s.StopId)?1:0,StringComparer.OrdinalIgnoreCase);
             var crossing=stops.Where(s=>
             {
                 double lower=s.StopRole==TrainStopRole.Origin?s.EarliestDepSeconds:s.EarliestArrSeconds;
                 double upper=s.StopRole==TrainStopRole.Origin?s.LatestDepSeconds:s.LatestArrSeconds;
-                return lower<=rule.EndTimeSeconds && upper>=rule.StartTimeSeconds &&
-                    (lower<rule.StartTimeSeconds || upper>rule.EndTimeSeconds);
+                return inWindow.Contains(s.StopId)
+                    ? lower < rule.StartTimeSeconds || upper > rule.EndTimeSeconds
+                    : lower <= rule.EndTimeSeconds && upper >= rule.StartTimeSeconds;
             }).Select(s=>s.StopId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            rows.Add(new("station:"+index++,stops.Select(s=>s.StopId).ToArray(),contributions.Values.Sum(),rule.MinStops,rule.MaxStops,contributions,crossing));
+            rows.Add(new("station:"+index++,stops.Select(s=>s.StopId).ToArray(),contributions.Values.Sum(),rule.MinStops,rule.MaxStops,contributions,crossing,inWindow));
         }
         return rows;
         double Time(TrainStopRecord s)=>s.StopRole==TrainStopRole.Origin?snapshot.DepartureSecondsByStopId[s.StopId]:snapshot.ArrivalSecondsByStopId[s.StopId];
@@ -81,21 +85,27 @@ internal static class QuotaDependencySupport
             foreach(var row in rows)
             {
                 if(++nodes>maxNodes || remaining?.Invoke()<=0){bounded=true;return new(stops,times,rows,bounded, NeedsReplacement: needsReplacement);}
-                // A released event can change membership even with its stop decision fixed.
-                var affected=row.StopIds.Where(id=>stops.Contains(id) || times.Contains(id) &&
-                    snapshot.StopByStopId[id]==1 && row.TimeCrossingStopIds.Contains(id)).ToArray();
-                if(affected.Length==0 && row.Violation==0)continue;
-                int minimum=row.Count-affected.Sum(id=>row.Contributions[id]);
-                int maximum=row.Count+affected.Count(id=>row.Contributions[id]==0);
-                // lower <= C+delta <= upper: positive slack needs no zero-net compensation.
-                bool needAdd=minimum<row.Lower,needRemove=maximum>row.Upper;
-                needsReplacement |= needAdd;
-                if(!needAdd && !needRemove)continue;
-                int addNeed=Math.Max(0,row.Lower-minimum),removeNeed=Math.Max(0,maximum-row.Upper);
-                foreach(string id in row.StopIds.Where(id=>!times.Contains(id)).OrderBy(id=>instance.StopsById[id].TrainIndex).ThenBy(id=>id,StringComparer.Ordinal))
+                int canLose = 0, canGain = 0;
+                foreach (string id in row.StopIds)
                 {
-                    bool canChange=domains[id].Lower==0 && domains[id].Upper==1 || snapshot.StopByStopId[id]==1 && row.TimeCrossingStopIds.Contains(id);
-                    if(!canChange)continue;
+                    if (!CanChange(row, id, stops.Contains(id), times.Contains(id))) continue;
+                    if (row.Contributions[id] == 1) canLose++;
+                    else canGain++;
+                }
+
+                needsReplacement |= row.Count - canLose < row.Lower;
+                // Estimate the net effect of the available swaps, while keeping the original quota rows authoritative.
+                int afterSwap = row.Count - canLose + canGain;
+                int addNeed = Math.Max(0, row.Lower - afterSwap);
+                int removeNeed = Math.Max(0, afterSwap - row.Upper);
+                if (addNeed == 0 && removeNeed == 0) continue;
+
+                foreach (string id in row.StopIds.Where(id => !times.Contains(id))
+                    .OrderBy(id => !trains.Contains(instance.StopsById[id].TrainIndex))
+                    .ThenBy(id => instance.StopsById[id].TrainIndex).ThenBy(id => id, StringComparer.Ordinal))
+                {
+                    bool optional = domains[id].Lower == 0 && domains[id].Upper == 1;
+                    if (!CanChange(row, id, optional, timeReleased: true)) continue;
                     if(row.Contributions[id]==0 && addNeed>0){if(Add(id)){changed=true;addNeed--;}}
                     else if(row.Contributions[id]==1 && removeNeed>0){if(Add(id)){changed=true;removeNeed--;}}
                     if(addNeed==0 && removeNeed==0)break;
@@ -103,5 +113,15 @@ internal static class QuotaDependencySupport
             }
         }
         return new(stops,times,rows,bounded, NeedsReplacement: needsReplacement);
+
+        // A station visit can change its count through its stop mode, its clock, or both.
+        bool CanChange(QuotaDependencyRow row, string id, bool stopReleased, bool timeReleased)
+        {
+            bool canCross = timeReleased && row.TimeCrossingStopIds.Contains(id);
+            if (row.Contributions[id] == 1) return stopReleased || canCross;
+            bool canStop = stopReleased || snapshot.StopByStopId[id] == 1;
+            bool canBeInside = row.InWindowStopIds is null || row.InWindowStopIds.Contains(id) || canCross;
+            return canStop && canBeInside && (stopReleased || canCross);
+        }
     }
 }
