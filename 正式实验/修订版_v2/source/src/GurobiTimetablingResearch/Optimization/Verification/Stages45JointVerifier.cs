@@ -5,7 +5,7 @@ namespace GurobiTimetablingResearch.Optimization;
 internal sealed record Stages45JointProof(bool CompleteMacro,bool JointFeasible,string Status,
     MasterSolutionSnapshot? Canonical,IReadOnlySet<int> ConflictTrains,object? MicroEvidence,
     SavedJointSnapshotVerificationResult? Readback,IReadOnlyList<PromotedMicroComponent> MicroRepairs,double Seconds,
-    IReadOnlySet<string>? ConflictStopIds=null,IReadOnlyList<ConditionalMacroTimeCut>? TimeCuts=null,DirectedJointProgress? JointProgress=null);
+    IReadOnlySet<string>? ConflictStopIds=null,IReadOnlyList<ConditionalMacroTimeCut>? TimeCuts=null,DirectedJointProgress? JointProgress=null, StrictCandidateAuditOutcome AuditOutcome=StrictCandidateAuditOutcome.Unresolved);
 
 internal static class Stages45JointVerifier
 {
@@ -31,6 +31,7 @@ internal static class Stages45JointVerifier
         MasterSolutionSnapshot? joint=null;object? evidence=null;List<PromotedMicroComponent> repairs=[];List<object> repairAudit=[];
         IReadOnlyList<ConditionalMacroTimeCut> timeCuts=[];
         DirectedJointProgress? jointProgress=null;
+        bool confirmedMicroRejection = false;
         FullMacroCandidateVerification macro=FullMacroCandidateVerifier.Verify(instance,candidate,policy,remaining,solveSeconds,
             Path.Combine(output,$"round_{round:D3}_complete.log"),(model,canonical)=>
             {
@@ -95,6 +96,9 @@ internal static class Stages45JointVerifier
                     timeCuts.Count,witnessErrors.Length+(identity.IsValid?0:1),
                     slave.StationResults.Count==instance.TrainStops.Select(s=>s.StationName).Distinct(StringComparer.OrdinalIgnoreCase).Count() &&
                     independent.Status!=MicroSolveStatus.Unknown && remaining()>0);
+                confirmedMicroRejection = slave.Status == MicroSolveStatus.ProvenInfeasible ||
+                    independent.Status == MicroSolveStatus.ProvenInfeasible ||
+                    (slave.StationResults.Sum(station => station.Requirements.Count) == instance.TrainStops.Count && witnessErrors.Length > 0);
                 if(promoteWitnessFailures && !fixedCheck.IsValid && !deferPromotion)
                 {
                     // A rejected saved assignment is not a proof that every assignment is infeasible.
@@ -128,11 +132,16 @@ internal static class Stages45JointVerifier
             });
         Stages45Runner.Write(output,$"round_{round:D3}_complete.json",macro with { Snapshot=null });
         Stages45Runner.Write(output,$"round_{round:D3}_micro.json",evidence);
-        if(macro.Snapshot is null) return Result(false,false,macro.Status,null,null);
-        if(joint is null) return Result(true,false,remaining()>0?"UnknownOrConflictingMicro":"UnknownJointBudget",macro.Snapshot,null);
+        if (macro.Snapshot is null)
+            return Result(false, false, macro.Status, null, null,
+                macro.Status is "UnknownCompleteCandidateRejected" or "UnknownCompleteCarrierViolation"
+                    ? StrictCandidateAuditOutcome.Rejected : BudgetOrUnresolved(macro.Status));
+        if (joint is null)
+            return Result(true, false, remaining() > 0 ? "UnknownOrConflictingMicro" : "UnknownJointBudget", macro.Snapshot, null,
+                confirmedMicroRejection ? StrictCandidateAuditOutcome.Rejected : BudgetOrUnresolved(macro.Status));
         string path=Path.Combine(output,$"joint_candidate_{round:D3}.snapshot.json");
         MasterSolutionSnapshotStore.Save(path,instance.Meta.InstanceName,joint);
-        if(remaining()<=0) return Result(true,false,"UnknownBeforeReadback",macro.Snapshot,null);
+        if(remaining()<=0) return Result(true,false,"UnknownBeforeReadback",macro.Snapshot,null, StrictCandidateAuditOutcome.BudgetExpired);
         try
         {
             var readback=SavedJointSnapshotVerifier.Run(instance,path,Path.Combine(output,$"readback_{round:D3}"),.05,StationEndpointOccupationPolicy.DefaultSeconds,remaining,policy);
@@ -140,11 +149,18 @@ internal static class Stages45JointVerifier
             var expected=ServiceBusinessObjectiveEvaluator.Calculate(instance,joint,policy);
             bool sameObjective=loaded.ServiceObjective==expected && ServiceBusinessObjectiveEvaluator.Calculate(instance,loaded,policy)==expected;
             bool accepted=readback.Passed && sameObjective && remaining()>0;
-            return Result(true,accepted,accepted?"JointFeasible":"UnknownReadbackRejected",accepted?loaded:macro.Snapshot,readback);
+            var outcome = accepted ? StrictCandidateAuditOutcome.Passed : remaining() <= 0
+                ? StrictCandidateAuditOutcome.BudgetExpired : StrictCandidateAuditOutcome.Rejected;
+            return Result(true, accepted, accepted ? "JointFeasible" : outcome == StrictCandidateAuditOutcome.BudgetExpired
+                ? "UnknownReadbackBudget" : "UnknownReadbackRejected", accepted ? loaded : macro.Snapshot, readback, outcome);
         }
-        catch(TimeoutException) { return Result(true,false,"UnknownReadbackBudget",macro.Snapshot,null); }
-        catch(BoundedSnapshotCandidateRejectedException) { return Result(true,false,"UnknownFixedSavedCandidateRejected",macro.Snapshot,null); }
-        Stages45JointProof Result(bool complete,bool accepted,string status,MasterSolutionSnapshot? snapshot,SavedJointSnapshotVerificationResult? readback)
-            =>new(complete,accepted,status,snapshot,conflicts,evidence,readback,repairs,clock.Elapsed.TotalSeconds,conflictStops,timeCuts,jointProgress);
+        catch(TimeoutException) { return Result(true,false,"UnknownReadbackBudget",macro.Snapshot,null, StrictCandidateAuditOutcome.BudgetExpired); }
+        catch(BoundedSnapshotCandidateRejectedException) { return Result(true,false,"UnknownFixedSavedCandidateRejected",macro.Snapshot,null, StrictCandidateAuditOutcome.Rejected); }
+        StrictCandidateAuditOutcome BudgetOrUnresolved(string status) => remaining() <= 0 ||
+            macro.NativeStatus == Gurobi.GRB.Status.TIME_LIMIT || status.Contains("Budget", StringComparison.Ordinal)
+            ? StrictCandidateAuditOutcome.BudgetExpired : StrictCandidateAuditOutcome.Unresolved;
+        Stages45JointProof Result(bool complete,bool accepted,string status,MasterSolutionSnapshot? snapshot,SavedJointSnapshotVerificationResult? readback,
+            StrictCandidateAuditOutcome outcome=StrictCandidateAuditOutcome.Unresolved)
+            =>new(complete,accepted,status,snapshot,conflicts,evidence,readback,repairs,clock.Elapsed.TotalSeconds,conflictStops,timeCuts,jointProgress,outcome);
     }
 }

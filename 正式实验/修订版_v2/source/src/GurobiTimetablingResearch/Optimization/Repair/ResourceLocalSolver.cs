@@ -3,12 +3,43 @@ using GurobiTimetablingResearch.Domain;
 
 namespace GurobiTimetablingResearch.Optimization;
 
-internal sealed record ResourceLocalOptions(double Seconds,string LogPath,int Seed=0,bool RequireZeroMicro=false,double DiagnosticSeconds=5,bool BoundedAlnsConstruction=false,ResourceGuidanceCaps? Guidance=null,bool ExploreStructure=false,bool AdaptiveQualityBudget=false,bool StopAtZeroMicro=false,double? QualityPatienceSeconds=null);
+internal sealed record ResourceLocalOptions(double Seconds,string LogPath,int Seed=0,bool RequireZeroMicro=false,double DiagnosticSeconds=5,bool BoundedAlnsConstruction=false,ResourceGuidanceCaps? Guidance=null,bool ExploreStructure=false,bool AdaptiveQualityBudget=false,bool StopAtZeroMicro=false,double? QualityPatienceSeconds=null)
+{
+    /// <summary>Stops after building and measuring the local model, before any optimization.</summary>
+    internal bool BuildOnly { get; init; }
+}
 internal sealed record ResourceLocalResult(string Status,MasterSolutionSnapshot? Candidate,double? MicroSlack,
     double BuildSeconds,double SolveSeconds,int NativeStatus,PartialDiscreteCompileAudit? Audit,int MicroRows=0,int MicroIntegers=0,
-    double PolishSeconds=0,double NumericalRecoverySeconds=0,bool NumericalRecoveryAttempted=false,ResourceNumericalAudit? NumericalAudit=null,IReadOnlyList<LocalMicroRepairSelectedAlternative>? SelectedResources=null,string? ConstructionLimitReason=null,string DiversityConstraint="None",IReadOnlyList<ResourceTightLink>? TightLinks=null);
+    double PolishSeconds=0,double NumericalRecoverySeconds=0,bool NumericalRecoveryAttempted=false,ResourceNumericalAudit? NumericalAudit=null,IReadOnlyList<LocalMicroRepairSelectedAlternative>? SelectedResources=null,string? ConstructionLimitReason=null,string DiversityConstraint="None",IReadOnlyList<ResourceTightLink>? TightLinks=null)
+{
+    /// <summary>Native dimensions and state available after a successful build-only run.</summary>
+    internal ResourceLocalBuildStats? BuildStats { get; init; }
+}
+
+/// <summary>Records the complete native MILP before optimization or presolve.</summary>
+/// <param name="Rows">Number of linear constraints.</param>
+/// <param name="Integers">Number of integer variables, including binaries.</param>
+/// <param name="NativeStatus">Gurobi model status at the point of measurement.</param>
+/// <param name="SolutionCount">Number of solutions in the model at the point of measurement.</param>
+internal sealed record ResourceLocalBuildStats(int Rows,int Integers,int NativeStatus,int SolutionCount);
 internal static class ResourceLocalSolver
 {
+    /// <summary>Maximum conditional station rows for bounded construction.</summary>
+    internal const int MaximumMicroRows = 2_000_000;
+
+    /// <summary>Maximum station choice and order integers for bounded construction.</summary>
+    internal const int MaximumMicroIntegers = 200_000;
+
+    /// <summary>Compiles the local MILP and optionally optimizes and polishes a repair candidate.</summary>
+    /// <param name="template">Reusable macro template that owns the original model.</param>
+    /// <param name="snapshot">Anchor timetable used for local restrictions and warm starts.</param>
+    /// <param name="neighborhood">Local release scope and stop-change budget.</param>
+    /// <param name="profile">Station resource assignments used for warm starts.</param>
+    /// <param name="options">Local construction, optimization and logging options.</param>
+    /// <param name="remaining">Optional shared deadline in remaining wall-clock seconds.</param>
+    /// <returns>The construction outcome and, in solve mode, any candidate and numerical audit.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The local duration or random seed is invalid.</exception>
+    /// <exception cref="ArgumentException">Adaptive quality patience is configured with an invalid value or mode.</exception>
     internal static ResourceLocalResult Solve(ResourceMacroTemplate template,MasterSolutionSnapshot snapshot,
         ResourceNeighborhood neighborhood,ResourceConflictProfile profile,ResourceLocalOptions options,Func<double>? remaining=null)
     {
@@ -41,8 +72,8 @@ internal static class ResourceLocalSolver
                         snapshot.ArrivalSecondsByStopId[stop.StopId],snapshot.DepartureSecondsByStopId[stop.StopId]));
             }
             var augmentation=StationMicroRepairModelAugmenter.Apply(view,requirements,StationEndpointOccupationPolicy.DefaultSeconds,variablePrefix:prefix,remaining:Left,
-                maximumRows:options.BoundedAlnsConstruction?2_000_000-microRows:null,
-                maximumAlternatives:options.BoundedAlnsConstruction?200_000-microIntegers:null,fixedSectionOrders:fixedSectionOrders);
+                maximumRows:options.BoundedAlnsConstruction?MaximumMicroRows-microRows:null,
+                maximumAlternatives:options.BoundedAlnsConstruction?MaximumMicroIntegers-microIntegers:null,fixedSectionOrders:fixedSectionOrders);
             augmentations.Add(augmentation);
             CheckBudget();
             microRows+=augmentation.ConditionalConstraintCount;microIntegers+=augmentation.OrderVariableCount+augmentation.AlternativeCount;
@@ -102,6 +133,14 @@ internal static class ResourceLocalSolver
         if(options.Guidance is not null)ResourceLocalSearchControls.ApplyGuidance(model,violation,options.Guidance);
         double built=clock.Elapsed.TotalSeconds;
         if(Left()<=0) return new("UnknownLocalBuildBudget",null,null,built,0,0,local.Audit,microRows,microIntegers);
+        if (options.BuildOnly)
+        {
+            model.Update();
+            return new("LocalBuildOnly",null,null,clock.Elapsed.TotalSeconds,0,0,local.Audit,microRows,microIntegers)
+            {
+                BuildStats = new(model.NumConstrs,model.NumIntVars,model.Status,model.SolCount)
+            };
+        }
         model.Set(GRB.IntParam.Threads,4);model.Set(GRB.IntParam.Seed,options.Seed);model.Set(GRB.IntParam.MIPFocus,1);
         // Match the unchanged full-candidate carrier's numerical contract. Fixed outside
         // events can carry sub-microsecond residuals accepted by that original verifier.

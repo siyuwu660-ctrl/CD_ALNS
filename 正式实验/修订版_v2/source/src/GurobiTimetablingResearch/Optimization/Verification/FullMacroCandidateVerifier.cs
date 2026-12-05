@@ -5,11 +5,21 @@ using GurobiTimetablingResearch.Domain;
 namespace GurobiTimetablingResearch.Optimization;
 
 internal sealed record FullMacroCandidateVerification(string Status,double Seconds,int CompleteRelations,int Variables,int Rows,
-    string SourceFingerprint,string? CompleteFingerprint,MasterValidationReport? Validation,MasterSolutionSnapshot? Snapshot);
+    string SourceFingerprint,string? CompleteFingerprint,MasterValidationReport? Validation,MasterSolutionSnapshot? Snapshot,
+    int? NativeStatus=null);
 
 /// <summary>Candidate-only complete carrier, not a global feasibility/optimality proof when it fails.</summary>
 internal static class FullMacroCandidateVerifier
 {
+    /// <summary>Builds and independently checks one macro candidate using a fresh native model.</summary>
+    /// <param name="instance">Full timetable instance.</param>
+    /// <param name="candidate">Physical timetable and saved order witnesses.</param>
+    /// <param name="policy">Service windows applied to the full instance.</param>
+    /// <param name="remainingSeconds">Reports the caller's remaining verification budget in seconds.</param>
+    /// <param name="solveSeconds">Maximum native solve time in seconds.</param>
+    /// <param name="logPath">Path for the native log.</param>
+    /// <param name="onVerified">Optional callback reading the solved model and its canonical snapshot.</param>
+    /// <returns>Candidate proof status, validator report and canonical snapshot when verified.</returns>
     internal static FullMacroCandidateVerification Verify(TimetablingInstance instance,MasterSolutionSnapshot candidate,
         ServiceWindowPolicy policy,Func<double> remainingSeconds,double solveSeconds,string logPath,
         Action<BasicMilpModel,MasterSolutionSnapshot>? onVerified=null)
@@ -17,9 +27,39 @@ internal static class FullMacroCandidateVerifier
         Stopwatch clock=Stopwatch.StartNew();
         string sourceFingerprint=SnapshotFingerprint.Calculate(candidate);
         if(remainingSeconds()<=0) return new("UnknownBudgetBeforeCompleteCarrier",clock.Elapsed.TotalSeconds,0,0,0,sourceFingerprint,null,null,null);
-        using BasicMilpModel complete=new BasicMilpModelBuilder(instance,neighborRadius:int.MaxValue,
-            serviceWindows:policy,screenTemporalPrecedence:true,
-            stationEventEdges:SavedJointSnapshotVerifier.ResolveSavedStationEdges(instance,candidate)).Build();
+        using BasicMilpModel complete=BuildCarrier(instance,candidate,policy);
+        return VerifyCandidate(complete,candidate,policy,remainingSeconds,solveSeconds,logPath,onVerified,clock,sourceFingerprint);
+    }
+
+    /// <summary>Builds the full macro model with temporal screening and the candidate's saved station-event set.</summary>
+    /// <param name="instance">Full timetable instance.</param>
+    /// <param name="candidate">Candidate providing station-event keys.</param>
+    /// <param name="policy">Service windows applied to the full instance.</param>
+    /// <returns>New native carrier owned by the caller.</returns>
+    internal static BasicMilpModel BuildCarrier(TimetablingInstance instance, MasterSolutionSnapshot candidate,
+        ServiceWindowPolicy policy) =>
+        new BasicMilpModelBuilder(instance, neighborRadius: int.MaxValue, serviceWindows: policy,
+            screenTemporalPrecedence: true,
+            stationEventEdges: SavedJointSnapshotVerifier.ResolveSavedStationEdges(instance, candidate)).Build();
+
+    /// <summary>Fixes and solves one candidate, recounts feasibility, and captures verified macro decisions.</summary>
+    /// <param name="complete">Complete native model before candidate equality rows are added.</param>
+    /// <param name="candidate">Physical timetable and saved order witnesses.</param>
+    /// <param name="policy">Service windows used to evaluate the canonical candidate objective.</param>
+    /// <param name="remainingSeconds">Reports the caller's remaining verification budget in seconds.</param>
+    /// <param name="solveSeconds">Maximum native solve time in seconds.</param>
+    /// <param name="logPath">Path for the native log.</param>
+    /// <param name="onVerified">Optional callback invoked with the solved carrier and the validated snapshot.</param>
+    /// <param name="clock">Running verification stopwatch, including construction time if applicable.</param>
+    /// <param name="sourceFingerprint">Fingerprint of the input candidate.</param>
+    /// <param name="temporaryRows">Receives handles to candidate equality rows when the caller reuses the carrier.</param>
+    /// <returns>Candidate proof status, validator report and canonical snapshot when verified.</returns>
+    /// <exception cref="InvalidDataException">The candidate is incomplete or violates the physical readback contract.</exception>
+    internal static FullMacroCandidateVerification VerifyCandidate(BasicMilpModel complete, MasterSolutionSnapshot candidate,
+        ServiceWindowPolicy policy, Func<double> remainingSeconds, double solveSeconds, string logPath,
+        Action<BasicMilpModel, MasterSolutionSnapshot>? onVerified, Stopwatch clock, string sourceFingerprint,
+        List<GRBConstr>? temporaryRows = null)
+    {
         complete.Model.Set(GRB.IntParam.OutputFlag,0);
         // Preserve every original bound. Only this candidate's physical decisions and existing order witnesses are fixed.
         FixAll(complete.ArrivalVars,candidate.ArrivalSecondsByStopId,"arrival");
@@ -33,6 +73,7 @@ internal static class FullMacroCandidateVerifier
         MasterSolutionSnapshotApplier.ApplyExpandableMacroMipStart(complete,candidate);
         complete.Model.Update();
         int variables=complete.Model.NumVars,rows=complete.Model.NumConstrs,relations=complete.SectionConflictCandidates.Count;
+        int? nativeStatus = null;
         if(remainingSeconds()<=0) return Result("UnknownBudgetDuringCompleteCarrierBuild");
         complete.Model.Set(GRB.DoubleParam.TimeLimit,Math.Min(solveSeconds,Math.Max(0.001,remainingSeconds())));
         complete.Model.Set(GRB.IntParam.Threads,4);
@@ -43,8 +84,9 @@ internal static class FullMacroCandidateVerifier
         complete.Model.Set(GRB.IntParam.LogToConsole,0);
         complete.Model.Set(GRB.StringParam.LogFile,logPath);
         complete.Optimize();
+        nativeStatus = complete.Model.Status;
         if(!complete.HasIncumbentSolution)
-            return Result(complete.Model.Status==GRB.Status.INFEASIBLE?"UnknownCompleteCandidateRejected":"UnknownCompleteCarrierNoIncumbent");
+            return Result(nativeStatus==GRB.Status.INFEASIBLE?"UnknownCompleteCandidateRejected":"UnknownCompleteCarrierNoIncumbent");
         MasterValidationReport validation=new MasterSolutionValidator().Validate(complete);
         if(!validation.IsFeasible || validation.Violations.Count!=0) return Result("UnknownCompleteCarrierViolation",validation);
         MasterSolutionSnapshot captured=MasterSolutionSnapshot.Capture(complete);
@@ -56,7 +98,7 @@ internal static class FullMacroCandidateVerifier
         MasterSolutionSnapshot canonical=candidate with {
             SectionPrecedenceByKey=captured.SectionPrecedenceByKey,
             StationEventPrecedenceByKey=captured.StationEventPrecedenceByKey,
-            ServiceObjective=ServiceBusinessObjectiveEvaluator.Calculate(instance,candidate,policy)
+            ServiceObjective=ServiceBusinessObjectiveEvaluator.Calculate(complete.Instance,candidate,policy)
         };
         // The complete carrier has already proved this exact physical candidate valid.
         // An exhausted micro/readback budget cannot revoke that completed macro proof.
@@ -67,7 +109,7 @@ internal static class FullMacroCandidateVerifier
 
         FullMacroCandidateVerification Result(string status,MasterValidationReport? report=null,MasterSolutionSnapshot? snapshot=null)
             =>new(status,clock.Elapsed.TotalSeconds,relations,variables,rows,sourceFingerprint,
-                snapshot is null?null:SnapshotFingerprint.Calculate(snapshot),report,snapshot);
+                snapshot is null?null:SnapshotFingerprint.Calculate(snapshot),report,snapshot,nativeStatus);
 
         void FixAll(IReadOnlyDictionary<string,GRBVar> variables,IReadOnlyDictionary<string,double> values,string family)
         {
@@ -76,7 +118,8 @@ internal static class FullMacroCandidateVerifier
             foreach(var pair in values)
             {
                 if(!double.IsFinite(pair.Value)) throw new InvalidDataException($"Invalid candidate {family} value.");
-                complete.Model.AddConstr(variables[pair.Key],GRB.EQUAL,pair.Value,$"complete_candidate::{family}::{pair.Key}");
+                GRBConstr row = complete.Model.AddConstr(variables[pair.Key],GRB.EQUAL,pair.Value,$"complete_candidate::{family}::{pair.Key}");
+                temporaryRows?.Add(row);
             }
         }
         void FixExisting(IReadOnlyDictionary<string,GRBVar> variables,IReadOnlyDictionary<string,int> values,string family)
@@ -85,7 +128,8 @@ internal static class FullMacroCandidateVerifier
             {
                 if(pair.Value is not (0 or 1) || !variables.TryGetValue(pair.Key,out GRBVar? variable))
                     throw new InvalidDataException($"Invalid candidate {family} witness: {pair.Key}.");
-                complete.Model.AddConstr(variable,GRB.EQUAL,pair.Value,$"complete_candidate::{family}::{pair.Key}");
+                GRBConstr row = complete.Model.AddConstr(variable,GRB.EQUAL,pair.Value,$"complete_candidate::{family}::{pair.Key}");
+                temporaryRows?.Add(row);
             }
         }
         static void Same(IReadOnlyDictionary<string,double> input,IReadOnlyDictionary<string,double> actual)
